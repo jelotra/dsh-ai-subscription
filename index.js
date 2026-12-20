@@ -16,6 +16,7 @@ import { PI_BUILTIN_PROVIDERS } from './core/pi-providers.js'
 import { createProviderRuntime, HttpError, sanitizeMessage } from './core/provider-runtime.js'
 import { githubCopilotAdapter } from './providers/github-copilot.js'
 import { openaiCodexAdapter } from './providers/openai-codex.js'
+import { googleApiKeyAdapter, openaiApiKeyAdapter } from './providers/api-key.js'
 
 export const name = 'dsh-ai-subscription'
 export const inject = ['credentials', 'piAiProviders']
@@ -34,7 +35,7 @@ const PLUGIN_VERSION = (() => {
   }
 })()
 
-export const DEFAULT_ADAPTERS = [githubCopilotAdapter, openaiCodexAdapter]
+export const DEFAULT_ADAPTERS = [githubCopilotAdapter, openaiCodexAdapter, openaiApiKeyAdapter, googleApiKeyAdapter]
 
 function isLoopback(req) {
   const host = req.headers.host

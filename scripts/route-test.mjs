@@ -99,8 +99,27 @@ const makeFakeAdapter = (id, displayName, modelsByRefresh, options = {}) => ({
   slug: id,
   displayName,
   shortName: displayName,
-  authMethods: ['device-code'],
+  authMethods: options.apiKey ? ['api-key'] : ['device-code'],
   ...(options.catalogSource ? { catalogSource: options.catalogSource } : {}),
+  ...(options.apiKey ? {
+    startApiKeyAuth({ key, label }) {
+      return { type: 'api_key', key, loginHint: label || `${id}-key` }
+    },
+    ...(options.probe ? {
+      probeAvailability: true,
+      probeGoogleModels: async ids => {
+        const availableIds = []
+        const unavailable = new Map()
+        const inconclusiveIds = []
+        for (const id of ids) {
+          if (options.probe.available.includes(id)) availableIds.push(id)
+          else if (options.probe.eligibility.includes(id)) unavailable.set(id, '该模型不再对新账号开放')
+          else inconclusiveIds.push(id)
+        }
+        return { availableIds, unavailable, inconclusiveIds }
+      },
+    } : {}),
+  } : {}),
   async startAuth() {
     return { userCode: 'ABCD-1234', verificationUri: 'https://example.com/device', authData: {} }
   },
@@ -146,8 +165,13 @@ const adapters = [
   makeFakeAdapter('github-copilot', 'GitHub Copilot', { rft_empty: [] }, { catalogSource: 'remote' }),
   makeFakeAdapter('openai-codex', 'OpenAI Codex', {}),
   makeFakeAdapter('codex-late', 'Codex Late', {}),
+  // slug 互为前缀：acct-codex- 是 acct-codex-late- 的前缀，回归归档归属校验。
+  makeFakeAdapter('codex', 'Codex', {}),
   makeFakeAdapter('pi-static', 'Pi Static', {}, { catalogSource: 'static' }),
   makeFakeAdapter('pi-runtime', 'Pi Runtime', {}, { catalogSource: 'runtime' }),
+  makeFakeAdapter('key-provider', 'Key Provider', {}, { apiKey: true, catalogSource: 'runtime', probe: { available: ['discovered-model'], eligibility: [] } }),
+  // 全部候选被探测剔除：路由只保留可用模型（fail-closed，撤路由）。
+  makeFakeAdapter('key-probe-filter', 'Key Probe Filter', {}, { apiKey: true, catalogSource: 'runtime', probe: { available: [], eligibility: ['discovered-model'] } }),
 ]
 
 // TTL 设短：让「快照路径触发额度刷新」在测试里可观测（生产由 apply 默认 2 分钟兜底）。
@@ -194,14 +218,14 @@ function check(name, fn) {
 const s0 = await getStatus()
 check('status returns both registered OAuth providers', () => {
   assert.equal(s0.status, 200)
-  assert.deepEqual(s0.json.providerOrder, ['github-copilot', 'openai-codex', 'codex-late', 'pi-static', 'pi-runtime'])
+  assert.deepEqual(s0.json.providerOrder, ['github-copilot', 'openai-codex', 'codex-late', 'codex', 'pi-static', 'pi-runtime', 'key-provider', 'key-probe-filter'])
 })
 
 check('status exposes the pi builtin provider registry with ready/WIP status', () => {
   assert.ok(Array.isArray(s0.json.piProviders))
   assert.ok(s0.json.piProviders.length >= 40)
   const ready = s0.json.piProviders.filter(p => p.support === 'ready').map(p => p.id)
-  assert.deepEqual(ready, ['github-copilot', 'openai-codex'])
+  assert.deepEqual(ready, ['github-copilot', 'openai-codex', 'openai', 'google'])
   assert.ok(s0.json.piProviders.some(p => p.id === 'kimi-coding' && p.support === 'wip'))
 })
 
@@ -442,6 +466,55 @@ check('status snapshot triggers stale quota refresh so the panel can update', ()
     codexFetchesAfter > codexFetchesBefore,
     `expected fetchAccount to be called by /status (before=${codexFetchesBefore}, after=${codexFetchesAfter})`,
   )
+})
+
+// API Key 登录路径：login-api-key 落库为 DSH 原生 {kind:'api-key', key} 记录，
+// 快照 usable、路由注册、重复 Key 拒绝。
+const prefixStatus = await getStatus()
+check('provider with prefix slug does not steal another provider archive', () => {
+  const codexAccounts = prefixStatus.json.providers['codex'].accounts
+  assert.equal(codexAccounts.some(a => a.login === 'dev'), false, 'acct-codex-late archive leaked into codex')
+  assert.equal(codexAccounts.length, 0)
+})
+
+const addKey = await postAction({ providerId: 'key-provider', action: 'login-api-key', key: 'sk-test-abc-123', label: 'work' })
+check('login-api-key stores a native api-key record and registers the route', () => {
+  assert.equal(addKey.status, 'ok')
+  assert.equal(addKey.snapshot.providers['key-provider'].record.usable, true)
+  assert.equal(addKey.snapshot.providers['key-provider'].record.summary?.hasKey, true)
+  assert.equal(providerRows.has('key-provider'), true)
+})
+const storedKeyRecord = memoryStore.get('llm-pi-ai/key-provider')
+check('api-key credential is stored in the DSH native shape', () => {
+  assert.equal(storedKeyRecord?.kind, 'api-key')
+  assert.equal(storedKeyRecord?.key, 'sk-test-abc-123')
+})
+const addDupKey = await postAction({ providerId: 'key-provider', action: 'login-api-key', key: 'sk-test-abc-123', label: 'dup' })
+check('duplicate api-key identity is rejected with 409', () => {
+  assert.equal(addDupKey.status, 'error')
+  assert.match(String(addDupKey.error), /409|已存在|重复/)
+})
+const keyStatus = await getStatus()
+check('api-key account appears in the account list as active', () => {
+  const accounts = keyStatus.json.providers['key-provider'].accounts
+  assert.equal(accounts.some(a => a.login === 'work' && a.active), true)
+})
+const keyRefresh = await postAction({ providerId: 'key-provider', action: 'refresh' })
+check('refresh on api-key provider does not throw', () => {
+  assert.equal(keyRefresh.status, 'ok')
+})
+
+// 探测过滤：路由仅保留账号可用模型。key-provider 的探测放行 discovered-model；
+// key-probe-filter 全部剔除（fail-closed，撤路由）。
+const keyModels = await getStatus()
+check('probe keeps account-available models on the route', () => {
+  assert.deepEqual(keyModels.json.providers['key-provider'].models.ids, ['discovered-model'])
+})
+const addFilteredKey = await postAction({ providerId: 'key-probe-filter', action: 'login-api-key', key: 'sk-filter-1', label: 'probe' })
+check('probe filters out all unavailable models and withdraws the route', () => {
+  assert.equal(addFilteredKey.status, 'ok')
+  assert.deepEqual(addFilteredKey.snapshot.providers['key-probe-filter'].models.ids, [])
+  assert.equal(providerRows.has('key-probe-filter'), false)
 })
 
 for (const d of disposers) { try { d() } catch {} }

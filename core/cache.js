@@ -36,6 +36,8 @@ export function sanitizeAccount(account) {
     org: account.org ?? null,
     endpoint: account.endpoint ?? null,
     resetAt: account.resetAt ?? null,
+    // API Key provider 的额度说明（如 Gemini 无用量端点的提示）。
+    quotaNote: typeof account.quotaNote === 'string' && account.quotaNote ? account.quotaNote : null,
     fetchedAt: Number.isFinite(account.fetchedAt) ? account.fetchedAt : null,
     meters,
   }

@@ -14,6 +14,8 @@ import {
   accessRemainingMs,
   createProviderVault,
   grantSummary,
+  isUsableApiKeyGrant,
+  isUsableGrant,
   isUsableOAuthGrant,
 } from './vault.js'
 
@@ -65,7 +67,57 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
    * Copilot is `remote`, Codex is `account`, and the default is `runtime` union.
    * A new provider cannot change how an existing one resolves its catalog.
    */
-  const resolveCatalog = async (baseCatalog, signal) => {
+  /**
+   * 账号侧可用性探测（adapter 声明 probeAvailability 时启用）：pi-ai 目录
+   * union 出来的模型未必是 key 真能跑的（如 Gemini 的 gemini-2.5-pro 对新
+   * 账号 404）。probe 不可用剔除，inconclusive（网络/限流）保留——宁可短时
+   * 陈旧也不因网络抖动误删模型。探测结果由 probe 模块自带缓存。
+   */
+  const probeCatalogAvailability = async (catalog, credential) => {
+    if (typeof adapter.probeGoogleModels !== 'function') return catalog
+    const apiKey = credential?.key ?? credential?.payload?.key
+    if (typeof apiKey !== 'string' || apiKey.length === 0) return catalog
+    const ids = Array.isArray(catalog?.ids) ? catalog.ids : []
+    if (ids.length === 0) return catalog
+    try {
+      const { availableIds, unavailable, inconclusiveIds, unreachable, unreachableReason } = await adapter.probeGoogleModels(ids, apiKey)
+      if (unreachable) {
+        // 网络不通：本轮探测无效，全部保留（fail-safe），诊断写明原因，
+        // 网络恢复后由短 TTL 的 inconclusive 缓存自动重探。
+        diagnostics?.warn?.(providerId, '网络不可达，跳过模型可用性探测，保留全部候选', { reason: unreachableReason })
+        diagnostics?.persist?.()
+        return catalog
+      }
+      // 预检通过 = 本轮探测结果可信：路由只保留明确可用的模型；
+      // 资格不可用与探测未确认（限流等）都剔除，全部明细落诊断。
+      const availableSet = new Set(availableIds)
+      const kept = ids.filter(id => availableSet.has(id))
+      if (kept.length === ids.length) {
+        diagnostics?.info?.(providerId, '模型可用性探测完成，全部候选可用', { kept: ids.length })
+        diagnostics?.persist?.()
+        return catalog
+      }
+      const facts = {}
+      for (const id of kept) {
+        facts[id] = { ...(catalog.facts?.[id] ?? {}), isDefault: false }
+      }
+      if (kept.length > 0) facts[kept[0]].isDefault = true
+      const dropped = ids.filter(id => !kept.includes(id))
+      diagnostics?.info?.(providerId, '模型可用性探测完成，路由仅保留账号可用模型', {
+        kept: kept.length,
+        droppedUnavailable: dropped.filter(id => unavailable.has(id)).map(id => `${id}: ${unavailable.get(id) ?? 'unknown'}`),
+        droppedUnverified: dropped.filter(id => unavailable.has(id) === false).map(id => `${id}: 探测未确认（限流/网络），下轮重探`),
+      })
+      diagnostics?.persist?.()
+      return { ids: kept, facts }
+    } catch (error) {
+      diagnostics?.warn?.(providerId, '模型可用性探测失败，保留全部候选', { reason: sanitizeMessage(error) })
+      diagnostics?.persist?.()
+      return catalog
+    }
+  }
+
+  const resolveCatalog = async (baseCatalog, signal, credential) => {
     if (!baseCatalog) return baseCatalog
     const installed = await fetchInstalledCatalog(providerId, signal)
     const { catalog, outcome } = resolveCatalogByStrategy(adapter.catalogSource, baseCatalog, installed)
@@ -73,7 +125,10 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
       diagnostics?.[outcome.level]?.(providerId, outcome.message, outcome.detail)
       diagnostics?.persist?.()
     }
-    return catalog
+    const probed = adapter.probeAvailability
+      ? await probeCatalogAvailability(catalog, credential)
+      : catalog
+    return probed
   }
 
   let routeRegistration = null
@@ -232,7 +287,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
       }
       return
     }
-    if (isUsableOAuthGrant(state.record)) {
+    if (isUsableGrant(state.record)) {
       const reasoning = effectiveReasoningEffort()
       const targetIds = enabledRouteModelIds()
       if (targetIds.length === 0 && Array.isArray(cachedModels?.ids) && cachedModels.ids.length === 0 && !cachedModels.error) {
@@ -391,7 +446,9 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
   }
 
   const syncActiveArchive = async ({ grant = state.record?.payload, account = cachedAccount, catalogIds, touch = false } = {}) => {
-    if (!account?.login || !isUsableOAuthGrant({ kind: 'grant', payload: grant })) return null
+    if (!account?.login) return null
+    // api-key grant 是裸 {type:'api_key', key}；oauth grant 在 payload 里。
+    if (grant?.type === 'api_key' ? !grant.key : !isUsableOAuthGrant({ kind: 'grant', payload: grant })) return null
     try {
       const previous = await vault.readAccountRecord(ctx, account.login).catch(() => null)
       const prevMeta = previous?.meta ?? {}
@@ -425,12 +482,14 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
   const syncAvailableModelIds = async (catalogIds, stillActive) => {
     if (adapter.catalogSource === 'remote' || !Array.isArray(catalogIds) || catalogIds.length === 0) return false
     const record = await refreshRecord()
-    if (!stillActive() || !isUsableOAuthGrant(record)) return false
+    if (!stillActive() || !isUsableGrant(record)) return false
+    // api-key 记录是顶层 {kind:'api-key', key}；统一规范化为 grant 形状再读写 availableModelIds。
+    const credential = isUsableApiKeyGrant(record) ? { type: 'api_key', key: record.key } : record.payload
     const enabled = selectEnabledModelIds(catalogIds, getPrefs().disabledModels)
-    const previous = Array.isArray(record.payload.availableModelIds) ? record.payload.availableModelIds : []
+    const previous = Array.isArray(credential.availableModelIds) ? credential.availableModelIds : []
     const same = previous.length === enabled.length && previous.every((id, index) => id === enabled[index])
     if (same) return false
-    await vault.commitActiveGrant(ctx, { ...record.payload, availableModelIds: enabled })
+    await vault.commitActiveGrant(ctx, { ...credential, availableModelIds: enabled })
     await vault.syncActiveMirror(ctx)
     await refreshRecord()
     if (!stillActive()) return false
@@ -446,17 +505,22 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
 
   const backgroundRefreshActive = ({ forceCatalog = false, touch = false } = {}) => {
     const myEpoch = switchEpoch
-    const key = `${myEpoch}:${state.record?.payload?.refresh ?? ''}`
+    const currentCredential = isUsableApiKeyGrant(state.record) ? state.record : state.record?.payload
+    const key = `${myEpoch}:${vault.grantIdentityOf(currentCredential) ?? ''}`
     if (backgroundRefresh && backgroundRefreshKey === key) return backgroundRefresh
     let runPromise
     runPromise = (async () => {
       try {
         if (disposed || switchEpoch !== myEpoch) return
         const record = await refreshRecord()
-        if (disposed || switchEpoch !== myEpoch || !isUsableOAuthGrant(record)) return
-        const payload = record.payload
-        const startingRefresh = payload.refresh
-        const stillActive = () => !disposed && switchEpoch === myEpoch && state.record?.payload?.refresh === startingRefresh
+        if (disposed || switchEpoch !== myEpoch || !isUsableGrant(record)) return
+        const payload = isUsableApiKeyGrant(record) ? record : record.payload
+        const identity = vault.grantIdentityOf(payload)
+        const stillActive = () => {
+          if (disposed || switchEpoch !== myEpoch) return false
+          const now = isUsableApiKeyGrant(state.record) ? state.record : state.record?.payload
+          return vault.grantIdentityOf(now) === identity
+        }
 
         if (!cachedAccount || !cachedAccount.fetchedAt) {
           try {
@@ -469,7 +533,9 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
         }
         let loginName = cachedAccount?.login ?? null
         if (!loginName) {
-          loginName = await vault.findAccountLoginByRefresh(ctx, payload.refresh).catch(() => null)
+          loginName = isUsableApiKeyGrant(record)
+            ? null // api-key 无 refresh 链，账户名来自 fetchAccount 的 loginHint
+            : await vault.findAccountLoginByRefresh(ctx, payload.refresh).catch(() => null)
           if (!stillActive()) return
           if (loginName && !cachedAccount) {
             const archived = await vault.readAccountRecord(ctx, loginName).catch(() => null)
@@ -483,7 +549,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
         const followsRuntimeCatalog = adapter.catalogSource !== 'remote'
         if (forceCatalog || followsRuntimeCatalog || !cachedModels || !Array.isArray(cachedModels.ids) || !cachedModelFacts) {
           try {
-            const catalog = await resolveCatalog(await adapter.fetchCatalog(payload))
+            const catalog = await resolveCatalog(await adapter.fetchCatalog(payload), undefined, payload)
             if (!stillActive()) return
             cachedModels = { ids: catalog.ids, fetchedAt: Date.now(), error: null }
             cachedModelFacts = catalog.facts ?? {}
@@ -501,9 +567,9 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
         if (cachedAccount?.login) {
           persistActiveView()
           const current = await refreshRecord()
-          if (stillActive() && isUsableOAuthGrant(current)) {
+          if (stillActive() && isUsableGrant(current)) {
             await syncActiveArchive({
-              grant: current.payload,
+              grant: isUsableApiKeyGrant(current) ? current : current.payload,
               account: cachedAccount,
               catalogIds: Array.isArray(cachedModels?.ids) ? cachedModels.ids : undefined,
               touch,
@@ -551,7 +617,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
       let facts = {}
       let catalogError = null
       try {
-        const catalog = await resolveCatalog(await adapter.fetchCatalog(rawGrant, controller.signal), controller.signal)
+        const catalog = await resolveCatalog(await adapter.fetchCatalog(rawGrant, controller.signal), controller.signal, rawGrant)
         modelIds = catalog.ids
         facts = catalog.facts ?? {}
       } catch (error) {
@@ -657,6 +723,80 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
     return { cancelled: true }
   }
 
+  /**
+   * API Key 添加：直接写入 `llm-pi-ai/<providerId>` 的 {kind:'api-key', key} 记录，
+   * 不经过设备码流程。目录用 adapter 的策略解析（api-key provider 用 runtime，
+   * 即 pi-ai 内置目录；account 不可用时保持空，不 union 内置）。
+   */
+  const loginApiKey = async body => {
+    diagnostics.info(providerId, 'API Key 添加请求', { label: typeof body?.label === 'string' ? body.label.slice(0, 64) : '' })
+    if (loginIsBusy()) throw new HttpError(409, '已有登录流程进行中，请先取消')
+    const key = typeof body?.key === 'string' ? body.key.trim() : ''
+    const label = typeof body?.label === 'string' ? body.label.trim() : ''
+    if (!key) throw new HttpError(400, 'API Key 不能为空')
+    // 标签只是显示名（落库时 slugifySegment 会归一化），只拒绝空白与路径分隔符。
+    if (/[\s/]/.test(label) || label.length > 64) {
+      throw new HttpError(400, '账号标签过长或包含空白/斜杠字符')
+    }
+    if (typeof adapter.startApiKeyAuth !== 'function') {
+      throw new HttpError(400, `${adapter.displayName} 不支持 API Key 登录`)
+    }
+
+    const grant = adapter.startApiKeyAuth({ key, label })
+    const loginName = typeof grant.loginHint === 'string' && grant.loginHint ? grant.loginHint : (label || 'api-key')
+    const identity = vault.grantIdentityOf(grant)
+    const duplicate = await vault.findDuplicateIdentityLogin(ctx, loginName, identity).catch(() => null)
+    if (duplicate) throw new HttpError(409, `该凭据已作为 @${duplicate} 存在，无法重复添加`)
+
+    let modelIds = []
+    let facts = {}
+    let catalogError = null
+    try {
+      const catalog = await resolveCatalog(await adapter.fetchCatalog(grant, undefined), undefined, grant)
+      modelIds = catalog?.ids ?? []
+      facts = catalog?.facts ?? {}
+    } catch (error) {
+      catalogError = sanitizeMessage(error)
+    }
+    const enabledModelIds = selectEnabledModelIds(modelIds, getPrefs().disabledModels)
+    const stored = { ...grant, ...(enabledModelIds.length > 0 ? { availableModelIds: enabledModelIds } : {}) }
+    if (enabledModelIds.length === 0) delete stored.availableModelIds
+
+    switchEpoch++
+    if (pendingFollowUpTimer) {
+      clearTimeout(pendingFollowUpTimer)
+      pendingFollowUpTimer = null
+    }
+    await vault.commitActiveGrant(ctx, stored)
+    await vault.syncActiveMirror(ctx)
+    cachedModels = { ids: modelIds, fetchedAt: Date.now(), error: catalogError }
+    cachedModelFacts = facts
+
+    let account = null
+    try {
+      account = await adapter.fetchAccount(stored, undefined, reportUsageError)
+    } catch (error) {
+      ctx.logger?.warn?.(`dsh-ai-subscription[${providerId}]: API Key 账户信息查询失败`, sanitizeMessage(error))
+    }
+    cachedAccount = sanitizeAccount({
+      login: account?.login ?? loginName,
+      plan: account?.plan ?? 'API Key',
+      planName: account?.planName ?? 'API Key',
+      endpoint: account?.endpoint ?? null,
+      meters: Array.isArray(account?.meters) ? account.meters : [],
+      fetchedAt: Date.now(),
+    })
+    await syncActiveArchive({ grant: stored, account: cachedAccount, catalogIds: modelIds, touch: true })
+    persistActiveView()
+
+    await refreshRecord()
+    ensureRouteRegistration()
+    emitModelsUpdated(ctx, providerId)
+    diagnostics.info(providerId, 'API Key 已添加', { login: loginName, modelCount: modelIds.length, catalogError })
+    diagnostics.persist()
+    return { login: loginName, modelCount: modelIds.length, catalogError }
+  }
+
   const doLogout = async () => {
     switchEpoch++
     if (pendingFollowUpTimer) {
@@ -685,7 +825,10 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
     const archived = await vault.readAccountRecord(ctx, loginName)
     if (!archived) throw new HttpError(404, `账号库中没有 ${loginName} 的存档`)
     let grant = archived.grant
-    const duplicateLogin = await vault.findDuplicateRefreshLogin(ctx, loginName, grant?.refresh).catch(() => null)
+    const identity = vault.grantIdentityOf(grant)
+    const duplicateLogin = (grant?.type === 'api_key'
+      ? await vault.findDuplicateIdentityLogin(ctx, loginName, identity).catch(() => null)
+      : await vault.findDuplicateRefreshLogin(ctx, loginName, grant?.refresh).catch(() => null))
     if (duplicateLogin) {
       throw new HttpError(409, `@${loginName} 的归档凭据与 @${duplicateLogin} 相同，无法切换。请先移除 @${loginName} 后再重新登录授权。`)
     }
@@ -743,7 +886,8 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
     if (loginIsBusy()) throw new HttpError(409, '登录流程进行中，请先完成或取消后再删除账号')
     const current = await refreshRecord()
     const activeRefresh = isUsableOAuthGrant(current) ? current.payload.refresh : null
-    const accounts = await vault.listAccounts(ctx, { activeRefresh })
+    const activeIdentity = isUsableGrant(current) ? vault.grantIdentityOf(current.kind === 'grant' ? current.payload : current) : null
+    const accounts = await vault.listAccounts(ctx, { activeRefresh, activeIdentity })
     const target = accounts.find(a => a.login === loginName)
     if (!target) throw new HttpError(404, '账号库中没有该账号的存档')
     const wasActive = target.active
@@ -786,7 +930,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
     let freshCatalogIds = null
     if (withModels) {
       try {
-        const catalog = await resolveCatalog(await adapter.fetchCatalog(nextRawGrant, signal), signal)
+        const catalog = await resolveCatalog(await adapter.fetchCatalog(nextRawGrant, signal), signal, nextRawGrant)
         if (Array.isArray(catalog.ids)) {
           freshCatalogIds = catalog.ids
           cachedModels = { ids: catalog.ids, fetchedAt: Date.now(), error: null }
@@ -821,6 +965,19 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
     const myEpoch = switchEpoch
     let record = await refreshRecord()
     if (disposed || switchEpoch !== myEpoch) return { refreshed: false }
+    if (isUsableApiKeyGrant(record)) {
+      // API Key 无 token 过期/订阅额度，仅重拉账户与目录（若适配器支持）。
+      try {
+        const quota = await adapter.fetchAccount(record.payload ?? record, undefined, reportUsageError)
+        const login = quota?.login ?? cachedAccount?.login ?? 'api-key'
+        cachedAccount = sanitizeAccount({ ...quota, login, fetchedAt: Date.now() })
+        persistActiveView()
+      } catch (error) {
+        diagnostics.warn(providerId, 'API Key 账户刷新失败', { reason: sanitizeMessage(error) })
+        diagnostics.persist()
+      }
+      return { refreshed: false }
+    }
     if (!isUsableOAuthGrant(record)) throw new HttpError(409, `尚未登录 ${adapter.displayName}`)
     const remaining = accessRemainingMs(record)
     let refreshed = false
@@ -853,16 +1010,19 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
 
   const doVerify = async () => {
     const record = await refreshRecord()
-    if (!isUsableOAuthGrant(record)) {
+    if (!isUsableGrant(record)) {
       lastVerify = { at: Date.now(), ok: false, stage: 'record', error: '尚未登录' }
       return lastVerify
     }
-    const refresh = record.payload.refresh
-    const stillActive = () => !disposed && state.record?.payload?.refresh === refresh
+    // api-key 记录是顶层 {kind:'api-key', key}，没有 grant payload；统一取凭据体。
+    const credential = isUsableApiKeyGrant(record) ? record : record.payload
+    const identity = vault.grantIdentityOf(credential)
+    const stillActive = () => !disposed && vault.grantIdentityOf(isUsableApiKeyGrant(state.record) ? state.record : state.record?.payload) === identity
     try {
-      const result = await adapter.verify(record.payload, undefined, reportUsageError)
+      const result = await adapter.verify(credential, undefined, reportUsageError)
       if (result.catalog) {
-        const catalog = await resolveCatalog(result.catalog)
+        const credential = isUsableApiKeyGrant(record) ? record : record.payload
+        const catalog = await resolveCatalog(result.catalog, undefined, credential)
         cachedModels = { ids: catalog.ids, fetchedAt: Date.now(), error: null }
         cachedModelFacts = catalog.facts ?? {}
         ensureRouteRegistration()
@@ -898,8 +1058,9 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
     if (!id || id.length > 200 || /\s/.test(id)) throw new HttpError(400, '模型参数无效')
     if (typeof body?.enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值')
     const record = await refreshRecord()
-    if (!isUsableOAuthGrant(record)) throw new HttpError(409, `尚未登录 ${adapter.displayName}`)
-    const payload = record.payload
+    if (!isUsableGrant(record)) throw new HttpError(409, `尚未登录 ${adapter.displayName}`)
+    // api-key 记录是顶层 {kind:'api-key', key}；统一规范化为 grant 形状再改 availableModelIds。
+    const payload = isUsableApiKeyGrant(record) ? { type: 'api_key', key: record.key } : record.payload
     const catalog = new Set([
       ...(Array.isArray(cachedModels?.ids) ? cachedModels.ids : []),
       ...(cachedModelFacts ? Object.keys(cachedModelFacts) : []),
@@ -937,7 +1098,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
     const mode = body?.mode === 'keep-default' ? 'keep-default' : (body?.mode === 'enable-all' ? 'enable-all' : null)
     if (!mode) throw new HttpError(400, 'mode 必须是 keep-default 或 enable-all')
     const record = await refreshRecord()
-    if (!isUsableOAuthGrant(record)) throw new HttpError(409, `尚未登录 ${adapter.displayName}`)
+    if (!isUsableGrant(record)) throw new HttpError(409, `尚未登录 ${adapter.displayName}`)
     const catalog = [
       ...new Set([
         ...(Array.isArray(cachedModels?.ids) ? cachedModels.ids : []),
@@ -957,7 +1118,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
     }
     setPrefs({ ...prefs, disabledModels: nextDisabled })
     const ordered = selectEnabledModelIds(catalog, nextDisabled)
-    const nextGrant = { ...record.payload, availableModelIds: ordered }
+    const nextGrant = { ...(isUsableApiKeyGrant(record) ? { type: 'api_key', key: record.key } : record.payload), availableModelIds: ordered }
     await vault.commitActiveGrant(ctx, nextGrant)
     await vault.syncActiveMirror(ctx)
     await refreshRecord()
@@ -977,7 +1138,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
     if (rawId !== null && rawId !== undefined && rawId !== '' && !id) throw new HttpError(400, '模型参数无效')
     const prefs = getPrefs()
     setPrefs({ ...prefs, defaultModelId: id ?? undefined })
-    if (id && isUsableOAuthGrant(state.record)) {
+    if (id && isUsableGrant(state.record)) {
       void syncAgentDefaultModel({ modelId: id, reasoningEffort: effectiveReasoningEffort() })
     }
     return { defaultModelId: id }
@@ -989,12 +1150,12 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
     const prefs = getPrefs()
     setPrefs({ ...prefs, defaultReasoningEffort: effort })
     ensureRouteRegistration()
-    if (isUsableOAuthGrant(state.record)) await syncAgentDefaultModel({ reasoningEffort: effort })
+    if (isUsableGrant(state.record)) await syncAgentDefaultModel({ reasoningEffort: effort })
     return { defaultReasoningEffort: effort }
   }
 
   const activateProvider = async () => {
-    if (!isUsableOAuthGrant(state.record)) throw new HttpError(409, `尚未登录 ${adapter.displayName}`)
+    if (!isUsableGrant(state.record)) throw new HttpError(409, `尚未登录 ${adapter.displayName}`)
     ensureRouteRegistration()
     const preferredModel = pickPreferredRouteModelId()
     if (!preferredModel) throw new HttpError(409, `当前 ${adapter.displayName} 账号无可用模型，无法切换`)
@@ -1013,7 +1174,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
     setPrefs({ ...prefs, disabled: !enabled || undefined })
     ensureRouteRegistration()
     emitModelsUpdated(ctx, providerId)
-    if (enabled && isUsableOAuthGrant(state.record)) {
+    if (enabled && isUsableGrant(state.record)) {
       void backgroundRefreshActive().catch(() => {})
     }
     return { enabled }
@@ -1033,7 +1194,8 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
     if (!loginName || /[\s/]/.test(loginName)) throw new HttpError(400, '账号参数无效')
     const current = await refreshRecord()
     const activeRefresh = isUsableOAuthGrant(current) ? current.payload.refresh : null
-    const accounts = await vault.listAccounts(ctx, { activeRefresh })
+    const activeIdentity = isUsableGrant(current) ? vault.grantIdentityOf(isUsableApiKeyGrant(current) ? current : current.payload) : null
+    const accounts = await vault.listAccounts(ctx, { activeRefresh, activeIdentity })
     const target = accounts.find(a => a.login === loginName)
     if (!target) throw new HttpError(404, '账号库中没有该账号的存档')
     const enabled = body?.enabled !== false
@@ -1055,7 +1217,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
   const refreshQuotaIfStale = () => {
     if (disposed || getPrefs().disabled === true) return
     const record = state.record
-    if (!isUsableOAuthGrant(record)) return
+    if (!isUsableOAuthGrant(record)) return // API Key 无订阅额度快照，跳过
     const refresh = record.payload.refresh
     const fetchedAt = cachedAccount?.fetchedAt
     if (Number.isFinite(fetchedAt) && Date.now() - fetchedAt < effectiveQuotaTtlMs) return
@@ -1097,11 +1259,12 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
       if (switchEpoch === startEpoch) state.record = latest
     } catch {}
     const activeRefresh = isUsableOAuthGrant(state.record) ? state.record.payload.refresh : null
+    const activeIdentity = isUsableGrant(state.record) ? vault.grantIdentityOf(isUsableApiKeyGrant(state.record) ? state.record : state.record.payload) : null
     let accounts = []
     let activeLogin = null
     let accountsError = null
     try {
-      accounts = await vault.listAccounts(ctx, { activeRefresh })
+      accounts = await vault.listAccounts(ctx, { activeRefresh, activeIdentity })
       accounts = accounts.map(a => ({ ...a, disabled: isAccountDisabled(a.login) || undefined }))
       activeLogin = accounts.find(a => a.active)?.login ?? null
       const activeAccount = accounts.find(a => a.active)
@@ -1112,7 +1275,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
             cachedAccount = archived ? cacheAccountFromMeta(archived.meta) : null
           }
         }
-      } else if (!activeRefresh) {
+      } else if (!activeRefresh && !activeIdentity) {
         cachedAccount = null
       }
     } catch (error) {
@@ -1140,7 +1303,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
       record: {
         key: vault.recordKey,
         present: Boolean(state.record),
-        usable: isUsableOAuthGrant(state.record),
+        usable: isUsableGrant(state.record),
         summary: grantSummary(state.record),
       },
       routeRegistered: routeRegistration !== null,
@@ -1176,21 +1339,29 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
   const dispatchAction = body => {
     const run = async () => {
       const action = typeof body?.action === 'string' ? body.action : ''
-      if (action === 'login-start') return startLogin(body)
-      if (action === 'login-cancel') return cancelLogin()
-      if (action === 'logout') return doLogout()
-      if (action === 'account-switch') return doAccountSwitch(body)
-      if (action === 'account-toggle') return doAccountToggle(body)
-      if (action === 'account-remove') return doAccountRemove(body)
-      if (action === 'activate-provider') return activateProvider()
-      if (action === 'provider-toggle') return setProviderEnabled(body)
-      if (action === 'model-toggle') return setModelEnabled(body)
-      if (action === 'model-batch') return batchToggleModels(body)
-      if (action === 'model-set-default') return setDefaultModel(body)
-      if (action === 'model-set-reasoning') return setDefaultReasoning(body)
-      if (action === 'refresh') return doRefresh()
-      if (action === 'verify') return doVerify()
-      throw new HttpError(400, '未知操作')
+      try {
+        if (action === 'login-start') return startLogin(body)
+        if (action === 'login-api-key') return loginApiKey(body)
+        if (action === 'login-cancel') return cancelLogin()
+        if (action === 'logout') return doLogout()
+        if (action === 'account-switch') return doAccountSwitch(body)
+        if (action === 'account-toggle') return doAccountToggle(body)
+        if (action === 'account-remove') return doAccountRemove(body)
+        if (action === 'activate-provider') return activateProvider()
+        if (action === 'provider-toggle') return setProviderEnabled(body)
+        if (action === 'model-toggle') return setModelEnabled(body)
+        if (action === 'model-batch') return batchToggleModels(body)
+        if (action === 'model-set-default') return setDefaultModel(body)
+        if (action === 'model-set-reasoning') return setDefaultReasoning(body)
+        if (action === 'refresh') return doRefresh()
+        if (action === 'verify') return doVerify()
+        throw new HttpError(400, '未知操作')
+      } catch (error) {
+        // 动作失败必须落诊断环：否则 client 只有一条弹窗小字，服务端无法回溯。
+        diagnostics.warn(providerId, `操作失败: ${action}`, { reason: sanitizeMessage(error) })
+        diagnostics.persist()
+        throw error
+      }
     }
     const next = mutationChain.then(run, run)
     mutationChain = next.catch(() => {})
@@ -1200,8 +1371,10 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quot
   const bootstrap = async () => {
     await refreshRecord()
     if (getPrefs().disabled === true) return
-    if (isUsableOAuthGrant(state.record)) {
-      const activeLogin = await vault.findAccountLoginByRefresh(ctx, state.record.payload.refresh).catch(() => null)
+    if (isUsableGrant(state.record)) {
+      const activeLogin = isUsableApiKeyGrant(state.record)
+        ? (await vault.listAccounts(ctx, { activeIdentity: vault.grantIdentityOf(state.record) })).find(a => a.active)?.login ?? null
+        : await vault.findAccountLoginByRefresh(ctx, state.record.payload.refresh).catch(() => null)
       if (activeLogin) {
         const archived = await vault.readAccountRecord(ctx, activeLogin).catch(() => null)
         restoreCachedView(activeLogin, archived?.meta ?? null)

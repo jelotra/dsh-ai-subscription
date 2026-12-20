@@ -55,6 +55,17 @@ window.__ModuleLoader__.load({
           signIn: '登录账号',
           addAccount: '添加账号',
           addAccountNote: '当前已有活跃账号。新增账号授权后将立即生效并归档，原账号仍保留在账号列表中，可随时一键切换。',
+          tabApiKey: 'API Key',
+          tabOAuth: 'OAuth 登录',
+          apiKeyHint: 'API Key 按量计费，凭据保存到 DSH 凭据库（llm-pi-ai/<provider>），不写入项目文件。',
+          apiKeyLabel: '账号标签（可选，用于区分多个 Key）',
+          apiKeyPlaceholder: '粘贴 API Key',
+          apiKeyAdd: '添加 API Key',
+          apiKeyAdding: '添加中…',
+          apiKeyOnly: '该供应商仅支持 API Key 模式',
+          oauthOnly: '该供应商仅支持 OAuth 登录',
+          modeOAuth: 'OAuth 订阅',
+          modeApiKey: 'API Key',
           signOut: '退出登录',
           refresh: '刷新额度',
           refreshShort: '刷新',
@@ -198,6 +209,17 @@ window.__ModuleLoader__.load({
           signIn: 'Sign in',
           addAccount: 'Add account',
           addAccountNote: 'An account is already signed in. Adding another account activates and archives it immediately while keeping existing accounts for one-click switching.',
+          tabApiKey: 'API Key',
+          tabOAuth: 'OAuth sign-in',
+          apiKeyHint: 'API keys are billed per use. The credential is stored in the DSH credential store (llm-pi-ai/<provider>), never in project files.',
+          apiKeyLabel: 'Account label (optional, to distinguish multiple keys)',
+          apiKeyPlaceholder: 'Paste API key',
+          apiKeyAdd: 'Add API Key',
+          apiKeyAdding: 'Adding…',
+          apiKeyOnly: 'This provider supports API Key only',
+          oauthOnly: 'This provider supports OAuth sign-in only',
+          modeOAuth: 'OAuth subscription',
+          modeApiKey: 'API Key',
           signOut: 'Sign out',
           refresh: 'Refresh quota',
           refreshShort: 'Refresh',
@@ -730,9 +752,19 @@ window.__ModuleLoader__.load({
       }, h('path', { d: icon.d }))
     }
 
-    function LoginModal({ providerId, providerStatus, onClose }) {
-      const signedInInitially = providerStatus?.record?.usable === true
-      const rawLogin = providerStatus?.login
+    function LoginModal({ providerId, members, brandLabel, providerStatus, onClose }) {
+      // 品牌组入口时 members 为成员列表，弹窗内切换登录方式；单 provider 时恒定。
+      const [pid, setPid] = React.useState(providerId)
+      const pStatus = pid === providerId
+        ? providerStatus
+        : (typeof statusCache === 'object' && statusCache?.providers?.[pid]) ?? null
+      const authMethods = Array.isArray(pStatus?.authMethods) ? pStatus.authMethods : ['device-code']
+      const apiKeyEnabled = authMethods.includes('api-key')
+      const oauthEnabled = authMethods.includes('device-code')
+      const defaultTab = apiKeyEnabled && !oauthEnabled ? 'api-key' : 'oauth'
+      const [tab, setTab] = React.useState(defaultTab)
+      const signedInInitially = pStatus?.record?.usable === true
+      const rawLogin = pStatus?.login
       const rawBusy = rawLogin?.phase === 'awaiting-approval' || rawLogin?.phase === 'exchanging'
       const [attemptStartedAt, setAttemptStartedAt] = React.useState(() => (rawBusy ? (rawLogin?.startedAt ?? 0) : null))
       const login = (rawBusy || (attemptStartedAt !== null && rawLogin && (rawLogin.startedAt ?? 0) >= attemptStartedAt))
@@ -745,6 +777,9 @@ window.__ModuleLoader__.load({
       const [error, setError] = React.useState(null)
       const [copied, setCopied] = React.useState(false)
       const [cancelBusy, setCancelBusy] = React.useState(false)
+      const [apiKey, setApiKey] = React.useState('')
+      const [apiKeyLabel, setApiKeyLabel] = React.useState('')
+      const [apiKeyBusy, setApiKeyBusy] = React.useState(false)
 
       const close = () => onClose(login?.phase === 'done' ? 'done' : null)
       const copyCode = () => {
@@ -764,7 +799,7 @@ window.__ModuleLoader__.load({
         setError(null)
         setAttemptStartedAt(Date.now() - 5000)
         try {
-          const res = await postAction({ providerId, action: 'login-start', enterpriseUrl: enterprise })
+          const res = await postAction({ providerId: pid, action: 'login-start', enterpriseUrl: enterprise })
           if (res?.startedAt) setAttemptStartedAt(res.startedAt)
           void loadStatus(true).catch(() => {})
         } catch (e) {
@@ -776,7 +811,7 @@ window.__ModuleLoader__.load({
         if (cancelBusy) return
         setCancelBusy(true)
         try {
-          await postAction({ providerId, action: 'login-cancel' })
+          await postAction({ providerId: pid, action: 'login-cancel' })
         } catch (e) {
           setError(String(e?.message || e))
         } finally {
@@ -785,8 +820,40 @@ window.__ModuleLoader__.load({
       }
 
       React.useEffect(() => {
-        if (!signedInInitially && !rawBusy) void start()
+        // api-key-only 成员没有设备码流程，不自动发起；OAuth 成员保持原自动弹出行为。
+        if (oauthEnabled && !signedInInitially && !rawBusy) void start()
       }, [])
+
+      const addApiKey = async () => {
+        if (apiKeyBusy) return
+        setError(null)
+        setApiKeyBusy(true)
+        try {
+          const res = await postAction({ providerId: pid, action: 'login-api-key', key: apiKey, label: apiKeyLabel })
+          if (res?.login) setApiKeyLabel(res.login)
+          setApiKey('')
+          void loadStatus(true).catch(() => {})
+          onClose('done')
+        } catch (e) {
+          console.error('[dsh-ai-subscription] addApiKey failed:', e)
+          setError(String(e?.message || e))
+        } finally {
+          setApiKeyBusy(false)
+        }
+      }
+
+      const isOAuthTab = tab === 'oauth'
+
+      // 认证模式由品牌（一级）聚合决定，而不是按二级 provider 拆分再各自限制：
+      // 组内任一成员支持 OAuth → 品牌有 OAuth 模式；任一支持 API Key → 有 API Key 模式。
+      // 模式 tab 切换时把请求路由到支持该模式的成员 provider。
+      const memberMethodPid = mode => (Array.isArray(members) ? members : [pid]).find(mid => {
+        const ms = mid === providerId ? providerStatus : (typeof statusCache === 'object' ? statusCache?.providers?.[mid] : null) ?? null
+        return Array.isArray(ms?.authMethods) && ms.authMethods.includes(mode)
+      })
+      const oauthPid = oauthEnabled ? pid : memberMethodPid('device-code')
+      const apiKeyPid = apiKeyEnabled ? pid : memberMethodPid('api-key')
+      const hasModeSwitch = Boolean(oauthPid && apiKeyPid)
 
       return h('div', {
         className: 'piac-modal-mask',
@@ -795,7 +862,38 @@ window.__ModuleLoader__.load({
         onClick: e => { if (e.target === e.currentTarget && !busy) close() },
       },
         h('div', { className: 'piac-modal' },
-          h('h3', { style: { margin: '0 0 10px', fontSize: '16px' } }, `${providerStatus?.displayName ?? providerId} · ${signedInInitially ? L.addAccount : L.signIn}`),
+          h('h3', { style: { margin: '0 0 10px', fontSize: '16px' } }, `${brandLabel ?? pStatus?.displayName ?? pid} · ${signedInInitially ? L.addAccount : L.signIn}`),
+          hasModeSwitch
+            ? h('div', { className: 'piac-tabs', style: { marginBottom: '12px' } },
+                h('button', {
+                  type: 'button', className: `piac-tab${isOAuthTab ? ' active' : ''}`,
+                  onClick: () => { setPid(oauthPid); setTab('oauth'); setError(null); setAttemptStartedAt(null) },
+                }, L.tabOAuth),
+                h('button', {
+                  type: 'button', className: `piac-tab${!isOAuthTab ? ' active' : ''}`,
+                  onClick: () => { setPid(apiKeyPid); setTab('api-key'); setError(null); setAttemptStartedAt(null) },
+                }, L.tabApiKey))
+            : null,
+          !isOAuthTab && apiKeyEnabled && h('div', null,
+            h('div', { className: 'piac-note', style: { marginBottom: '10px' } }, L.apiKeyHint),
+            error ? h('div', { style: { color: '#e5534b', fontSize: '12px', marginBottom: '10px', fontWeight: 600 } }, `${L.loginFailed}: ${error}`) : null,
+            h('label', { style: { display: 'block', fontSize: '12px', opacity: 0.7, marginBottom: '4px' } }, L.apiKeyLabel),
+            h('input', {
+              className: 'piac-input', value: apiKeyLabel, placeholder: L.apiKeyPlaceholder,
+              style: { marginBottom: '10px' }, onChange: e => setApiKeyLabel(e.target.value),
+            }),
+            h('label', { style: { display: 'block', fontSize: '12px', opacity: 0.7, marginBottom: '4px' } }, L.tabApiKey),
+            h('input', {
+              className: 'piac-input', type: 'password', value: apiKey, placeholder: L.apiKeyPlaceholder,
+              onChange: e => setApiKey(e.target.value),
+            }),
+            h('div', { style: { display: 'flex', gap: '8px', marginTop: '12px' } },
+              h('button', {
+                type: 'button', className: 'piac-btn piac-btn-primary', disabled: apiKeyBusy || !apiKey.trim(),
+                onClick: () => void addApiKey(),
+              }, apiKeyBusy ? L.apiKeyAdding : L.apiKeyAdd),
+              h('button', { type: 'button', className: 'piac-btn', onClick: close }, L.cancel))),
+          isOAuthTab && h('div', null,
           busy && login?.verificationUri && h('div', null,
             h('div', { className: 'piac-note', style: { display: 'flex', alignItems: 'center', gap: '8px' } },
               h('span', { className: 'piac-spin' }),
@@ -811,7 +909,7 @@ window.__ModuleLoader__.load({
               h('button', { type: 'button', className: 'piac-btn', disabled: cancelBusy, onClick: () => void cancelInFlight() }, L.cancel))),
           !busy && !finished && h('div', null,
             signedInInitially ? h('div', { className: 'piac-note', style: { marginBottom: '10px' } }, L.addAccountNote) : null,
-            providerId === 'github-copilot'
+            pid === 'github-copilot'
               ? h('div', { style: { marginBottom: '12px' } },
                   h('label', { style: { display: 'block', fontSize: '12px', opacity: 0.7, marginBottom: '4px' } }, L.enterpriseLabel),
                   h('input', { className: 'piac-input', value: enterprise, placeholder: L.enterprisePlaceholder, onChange: e => setEnterprise(e.target.value) }))
@@ -826,7 +924,7 @@ window.__ModuleLoader__.load({
             h('div', { style: { display: 'flex', gap: '8px', marginTop: '12px' } },
               login.phase !== 'done' ? h('button', { type: 'button', className: 'piac-btn piac-btn-primary', onClick: () => void start() }, L.tryAgain) : null,
               h('button', { type: 'button', className: 'piac-btn', onClick: close }, L.close))),
-          error ? h('div', { style: { color: '#e5534b', fontSize: '12px', marginTop: '8px' } }, error) : null))
+          error ? h('div', { style: { color: '#e5534b', fontSize: '12px', marginTop: '8px' } }, error) : null)))
     }
 
     // 推理档位显示名（首字母大写的驼峰，XHigh 特判双大写）。
@@ -981,7 +1079,7 @@ window.__ModuleLoader__.load({
         h('div', { style: { display: 'flex', justifyContent: 'center', padding: '4px 0 8px' } },
           h('button', { type: 'button', className: 'piac-btn', onClick: () => void toggle() },
             open ? L.diagTitle : L.diagToggle)),
-        open ? h('div', { className: 'piac-card', style: { maxHeight: '200px', overflowY: 'auto' } },
+        open ? h('div', { className: 'piac-card', style: { maxHeight: 'min(480px, 55vh)', overflowY: 'auto' } },
           loading ? h('div', { className: 'piac-note' }, L.loading)
             : error ? h('div', { className: 'piac-note' }, `${L.loadFailed}: ${error}`)
               : shown.length === 0 ? h('div', { className: 'piac-note' }, L.diagEmpty)
@@ -997,8 +1095,38 @@ window.__ModuleLoader__.load({
     const DEFAULT_PROVIDER_META = {
       'github-copilot': { displayName: 'GitHub Copilot' },
       'openai-codex': { displayName: 'OpenAI Codex' },
+      'openai': { displayName: 'OpenAI' },
+      'google': { displayName: 'Google Gemini' },
     }
     const DEFAULT_PROVIDER_ORDER = ['github-copilot', 'openai-codex']
+    /**
+     * 品牌归组：同一家的订阅 OAuth 与 API Key 在底层是两个 provider（pi-ai 的
+     * provider id、凭据、模型路由都分开），但 UI 上合并为一个品牌入口——
+     * tab 栏单 chip，添加账号弹窗内切换登录方式，面板内子切换。
+     */
+    const PROVIDER_BRAND_GROUPS = {
+      openai: { label: 'OpenAI', members: ['openai-codex', 'openai'] },
+    }
+
+    /** 折叠 providerOrder 为显示条目：组内成员齐全才合并，保持原有出现顺序。 */
+    function foldProviderTabs(providerOrder) {
+      const folded = []
+      const foldedGroups = new Set()
+      for (const pid of providerOrder) {
+        const gKey = Object.keys(PROVIDER_BRAND_GROUPS).find(key =>
+          PROVIDER_BRAND_GROUPS[key].members.includes(pid)
+          && PROVIDER_BRAND_GROUPS[key].members.every(m => providerOrder.includes(m)))
+        if (gKey) {
+          if (!foldedGroups.has(gKey)) {
+            foldedGroups.add(gKey)
+            folded.push({ kind: 'brand', key: gKey, tabKey: `brand:${gKey}`, ...PROVIDER_BRAND_GROUPS[gKey] })
+          }
+        } else {
+          folded.push({ kind: 'single', id: pid, tabKey: pid })
+        }
+      }
+      return folded
+    }
 
     function PiAiPanel() {
       const { status, error } = usePiAiStatus()
@@ -1009,14 +1137,25 @@ window.__ModuleLoader__.load({
       const readyProviderCount = piProviderEntries.filter(entry =>
         entry?.support === 'ready' && providerOrder.includes(entry.id)).length
       const [activeTab, setActiveTab] = React.useState(null)
-      const currentProviderId = (activeTab && providerOrder.includes(activeTab)) ? activeTab : providerOrder[0]
+      const foldedTabs = foldProviderTabs(providerOrder)
+      // 品牌组内当前子 provider：记忆用户选择，默认取已登录成员，再退第一个。
+      const [brandSub, setBrandSub] = React.useState({})
+      const resolveBrandMember = entry => {
+        const saved = brandSub[entry.key]
+        if (saved && entry.members.includes(saved)) return saved
+        const usable = entry.members.find(id => status?.providers?.[id]?.record?.usable === true)
+        return usable ?? entry.members.find(id => providerOrder.includes(id)) ?? entry.members[0]
+      }
+      const activeEntry = foldedTabs.find(entry => entry.tabKey === activeTab) ?? foldedTabs[0] ?? null
+      const currentProviderId = activeEntry
+        ? (activeEntry.kind === 'brand' ? resolveBrandMember(activeEntry) : activeEntry.id)
+        : providerOrder[0]
+      const activeBrandEntry = activeEntry?.kind === 'brand' ? activeEntry : null
       const pStatus = status?.providers?.[currentProviderId] ?? DEFAULT_PROVIDER_META[currentProviderId] ?? null
       // 停用分两层，语义不同：
       // - providerDisabled（横幅）：Provider 级停用，所有账号停用、撤整个路由；
       // - 账号停用（account-toggle）：只关停单个账号，凭据与归档保留，可启用后切回。
       // Provider 停用时账号卡仍保留账号级操作（刷新/校验/退出登录/删除），模型表可继续编辑。
-      const providerDisabled = pStatus?.enabled === false
-
       const [notice, setNotice] = React.useState(null)
       const [builtinOpen, setBuiltinOpen] = React.useState(false)
       const builtinRef = React.useRef(null)
@@ -1024,6 +1163,7 @@ window.__ModuleLoader__.load({
       const [confirmSignOut, setConfirmSignOut] = React.useState(false)
       const [removeConfirm, setRemoveConfirm] = React.useState(null)
       const [selectedLogin, setSelectedLogin] = React.useState(null)
+      const [selectedPid, setSelectedPid] = React.useState(null)
       const [switchTarget, setSwitchTarget] = React.useState(null)
       // busy 按动作分片：一个请求只禁用触发它的控件，其余按钮/勾选保持原样，
       // 不再整页联动变灰（对齐 copilot-connector 的 per-action busy）。
@@ -1054,10 +1194,10 @@ window.__ModuleLoader__.load({
         }
       }, [builtinOpen])
 
-      const runAction = async (body, { success, busySetter } = {}) => {
+      const runAction = async (body, { success, busySetter, pid } = {}) => {
         busySetter?.(true)
         try {
-          const res = await postAction({ providerId: currentProviderId, ...body })
+          const res = await postAction({ providerId: pid ?? focusedPid ?? currentProviderId, ...body })
           if (success) setNotice({ type: 'ok', text: success })
           return res
         } catch (e) {
@@ -1068,13 +1208,15 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const switchAccount = async loginName => {
+      const switchAccount = async (loginName, pid) => {
         if (switchTarget || removeBusy) return
         setSelectedLogin(loginName)
+        if (pid) setSelectedPid(pid)
         setSwitchTarget(loginName)
         try {
-          const res = await postAction({ providerId: currentProviderId, action: 'account-switch', login: loginName })
-          const actual = res?.snapshot?.providers?.[currentProviderId]?.activeLogin
+          const targetPid = pid ?? focusedPid ?? currentProviderId
+          const res = await postAction({ providerId: targetPid, action: 'account-switch', login: loginName })
+          const actual = res?.snapshot?.providers?.[targetPid]?.activeLogin
           if (actual && actual !== loginName) {
             setNotice({ type: 'error', text: L.switchMismatch(loginName, actual) })
           } else {
@@ -1087,24 +1229,37 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const toggleAccount = async (loginName, enabled) => {
+      const toggleAccount = async (loginName, enabled, pid) => {
         await runAction(
           { action: 'account-toggle', login: loginName, enabled },
-          { success: enabled ? L.accountEnabledDone : L.accountDisabledDone, busySetter: setAccountToggleBusy })
+          { success: enabled ? L.accountEnabledDone : L.accountDisabledDone, busySetter: setAccountToggleBusy, pid })
       }
 
-      const accounts = Array.isArray(pStatus?.accounts) ? pStatus.accounts : []
-      const activeLogin = pStatus?.activeLogin ?? null
-      const effectiveActive = switchTarget ?? activeLogin
-      const focusedLogin = (selectedLogin && accounts.some(a => a.login === selectedLogin))
+      // 品牌组：账号 dock 聚合组内全部成员的账号（订阅 + API Key 一列），点击
+      // 自动切到所属子 provider；单 provider 行为不变。_pid 标记账号归属，
+      // 详情与操作发往该成员，不再需要独立的分组切换行。
+      const memberPids = activeBrandEntry ? activeBrandEntry.members : [currentProviderId]
+      const accounts = memberPids.flatMap(pid => {
+        const ps = pid === currentProviderId ? pStatus : (status?.providers?.[pid] ?? null)
+        return (Array.isArray(ps?.accounts) ? ps.accounts : []).map(a => ({ ...a, _pid: pid }))
+      })
+      const activeRow = accounts.find(a => a.active) ?? null
+      const focusedPid = (selectedLogin && selectedPid && accounts.some(a => a.login === selectedLogin && a._pid === selectedPid))
+        ? selectedPid
+        : (activeRow?._pid ?? memberPids[0])
+      const focusedSource = focusedPid === currentProviderId ? pStatus : (status?.providers?.[focusedPid] ?? null)
+      const focusedLogin = (selectedLogin && accounts.some(a => a.login === selectedLogin && a._pid === focusedPid))
         ? selectedLogin
-        : (effectiveActive ?? accounts[0]?.login ?? null)
-      const focusedRow = accounts.find(a => a.login === focusedLogin) ?? null
-      const focusedView = focusedLogin
-        ? (focusedLogin === activeLogin
-            ? { account: pStatus?.account, models: pStatus?.models, modelFacts: pStatus?.modelFacts, lastVerify: pStatus?.lastVerify, cached: false }
-            : (pStatus?.accountViews?.[focusedLogin] ? { ...pStatus.accountViews[focusedLogin], cached: true } : null))
+        : (activeRow?.login ?? accounts[0]?.login ?? null)
+      const focusedRow = accounts.find(a => a.login === focusedLogin && a._pid === focusedPid) ?? null
+      const focusedView = focusedRow
+        ? (focusedRow.active
+            ? { account: focusedSource?.account, models: focusedSource?.models, modelFacts: focusedSource?.modelFacts, lastVerify: focusedSource?.lastVerify, cached: false }
+            : (focusedSource?.accountViews?.[focusedLogin] ? { ...focusedSource.accountViews[focusedLogin], cached: true } : null))
         : null
+      const activeLogin = focusedSource?.activeLogin ?? null
+      // 聚焦账号所属成员被停用时显示横幅（组内成员独立启停）。
+      const providerDisabled = focusedSource?.enabled === false
       const loginInFlight = pStatus?.login?.phase === 'awaiting-approval' || pStatus?.login?.phase === 'exchanging'
 
       const modelIds = Array.isArray(focusedView?.models?.ids) ? focusedView.models.ids : null
@@ -1122,20 +1277,25 @@ window.__ModuleLoader__.load({
               h('div', { className: 'piac-sub' }, L.subtitle))),
           h('div', { className: 'piac-tabs', role: 'tablist' },
             h('div', { className: 'piac-tabs-list' },
-              providerOrder.map(pid => {
-                const ps = status?.providers?.[pid]
-                const isAct = pid === currentProviderId
+              foldedTabs.map(entry => {
+                const isAct = entry.tabKey === activeTab || (activeTab === null && entry === foldedTabs[0])
+                const memberStatuses = entry.kind === 'brand'
+                  ? entry.members.map(mid => ({ id: mid, ps: status?.providers?.[mid] }))
+                  : [{ id: entry.id, ps: status?.providers?.[entry.id] }]
+                const usableMember = memberStatuses.find(m => m.ps?.record?.usable === true)
+                const ps = entry.kind === 'brand' ? (usableMember?.ps ?? memberStatuses[0]?.ps) : memberStatuses[0]?.ps
+                const displayId = entry.kind === 'brand' ? (usableMember?.id ?? memberStatuses[0]?.id) : entry.id
                 return h('button', {
-                  key: pid,
+                  key: entry.tabKey,
                   type: 'button',
                   role: 'tab',
                   'aria-selected': isAct,
-                  className: `piac-tab${isAct ? ' active' : ''}${ps?.enabled === false ? ' off' : ''}`,
-                  onClick: () => { setActiveTab(pid); setSelectedLogin(null) },
+                  className: `piac-tab${isAct ? ' active' : ''}${memberStatuses.every(m => m.ps && m.ps.enabled === false) ? ' off' : ''}`,
+                  onClick: () => { setActiveTab(entry.tabKey); setSelectedLogin(null) },
                 },
-                  h(ProviderIcon, { providerId: pid, size: 14 }),
+                  h(ProviderIcon, { providerId: entry.kind === 'brand' ? displayId : entry.id, size: 14 }),
                   h('span', { className: `piac-dot${ps?.record?.usable ? ' on' : ''}` }),
-                  h('span', null, ps?.displayName ?? pid),
+                  h('span', null, entry.kind === 'brand' ? entry.label : (ps?.displayName ?? entry.id)),
                   h('span', { className: 'piac-tab-sub' }, ps?.activeLogin ? `@${ps.activeLogin}` : L.notLoggedIn))
               })),
             piProviderEntries.length > 0
@@ -1180,15 +1340,26 @@ window.__ModuleLoader__.load({
           h('div', { className: 'piac-dock' },
             h('div', { className: 'piac-dock-list' },
               accounts.map(row => {
-                const isAct = row.login === effectiveActive
-                const isSel = row.login === focusedLogin
+                const isAct = row.active === true
+                const isSel = row.login === focusedLogin && row._pid === focusedPid
+                const rowModeLabel = activeBrandEntry
+                  ? ((() => {
+                      const rowPs = row._pid === currentProviderId ? pStatus : (status?.providers?.[row._pid] ?? null)
+                      return Array.isArray(rowPs?.authMethods) && rowPs.authMethods.includes('api-key') ? L.modeApiKey : L.modeOAuth
+                    })())
+                  : null
                 return h('div', {
-                  key: row.login,
+                  key: `${row._pid}/${row.login}`,
                   className: `piac-chip${isAct ? ' active' : ''}${isSel ? ' selected' : ''}${row.disabled ? ' off' : ''}`,
-                  onClick: () => setSelectedLogin(row.login),
+                  onClick: () => {
+                    setSelectedLogin(row.login)
+                    setSelectedPid(row._pid)
+                    if (activeBrandEntry) setBrandSub(prev => ({ ...prev, [activeBrandEntry.key]: row._pid }))
+                  },
                 },
                   h('span', { className: 'piac-avatar' }, row.login.slice(0, 1).toUpperCase()),
                   h('span', { style: { fontSize: '12.5px', fontWeight: 600 } }, `@${row.login}`),
+                  rowModeLabel ? h('span', { className: 'piac-note', style: { fontSize: '10px' } }, rowModeLabel) : null,
                   isAct && providerDisabled ? h('span', { className: 'piac-tag-warn' }, L.accountDisabledTag) : isAct ? h('span', { className: 'piac-tag' }, L.accountsActive) : null,
                   !isAct && row.disabled ? h('span', { className: 'piac-note' }, L.accountDisabledTag) : null,
                   !isAct ? h('button', {
@@ -1198,8 +1369,8 @@ window.__ModuleLoader__.load({
                     disabled: row.disabled ? accountToggleBusy : (Boolean(switchTarget) || removeBusy || providerDisabled),
                     onClick: e => {
                       e.stopPropagation()
-                      if (row.disabled) void toggleAccount(row.login, true)
-                      else void switchAccount(row.login)
+                      if (row.disabled) void toggleAccount(row.login, true, row._pid)
+                      else void switchAccount(row.login, row._pid)
                     },
                   }, row.disabled ? L.accountEnable : (switchTarget === row.login ? L.accountsSwitching : L.accountsSwitch)) : null)
                })),
@@ -1229,17 +1400,17 @@ window.__ModuleLoader__.load({
                     h('div', null,
                       h('div', { style: { fontSize: '15px', fontWeight: 650, display: 'flex', alignItems: 'center', gap: '8px' } },
                         `@${focusedRow.login}`,
-                        focusedRow.login === activeLogin
+                        focusedRow.active
                           ? (providerDisabled ? h('span', { className: 'piac-tag-warn' }, L.accountDisabledTag) : h('span', { className: 'piac-tag' }, L.accountsActive))
                           : null,
-                        focusedRow.disabled && focusedRow.login !== activeLogin ? h('span', { className: 'piac-note', style: { border: '1px dashed rgba(127,127,127,.45)', borderRadius: '999px', padding: '1px 7px' } }, L.accountDisabledTag) : null,
+                        focusedRow.disabled && !focusedRow.active ? h('span', { className: 'piac-note', style: { border: '1px dashed rgba(127,127,127,.45)', borderRadius: '999px', padding: '1px 7px' } }, L.accountDisabledTag) : null,
                         focusedView?.account?.planName ? h('span', { className: 'piac-note' }, focusedView.account.planName) : null),
                       h('div', { className: 'piac-note' }, L.accountsModels(focusedRow.modelCount, focusedRow.catalogCount))),
                     h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
                       // Provider 停用（横幅层）：账号级操作照常可用，Provider 级启停只在横幅。
                       providerDisabled
                         ? h(React.Fragment, null,
-                            focusedRow.login === activeLogin
+                            focusedRow.active
                               ? h(React.Fragment, null,
                                   h('button', { type: 'button', className: 'piac-btn', disabled: refreshBusy, onClick: () => void runAction({ action: 'refresh' }, { success: L.refreshed, busySetter: setRefreshBusy }) }, L.refresh),
                                   h('button', { type: 'button', className: 'piac-btn', disabled: verifyBusy, onClick: () => void runAction({ action: 'verify' }, { busySetter: setVerifyBusy }) }, L.verify),
@@ -1247,7 +1418,7 @@ window.__ModuleLoader__.load({
                               : null,
                             h('button', { type: 'button', className: 'piac-btn piac-btn-danger', onClick: () => setRemoveConfirm(focusedRow.login) }, L.accountsRemove))
                         : h(React.Fragment, null,
-                            focusedRow.login === activeLogin
+                            focusedRow.active
                               ? h(React.Fragment, null,
                                   h('button', { type: 'button', className: 'piac-btn', disabled: refreshBusy, onClick: () => void runAction({ action: 'refresh' }, { success: L.refreshed, busySetter: setRefreshBusy }) }, L.refresh),
                                   h('button', { type: 'button', className: 'piac-btn', disabled: verifyBusy, onClick: () => void runAction({ action: 'verify' }, { busySetter: setVerifyBusy }) }, L.verify),
@@ -1258,11 +1429,11 @@ window.__ModuleLoader__.load({
                                     className: 'piac-btn piac-btn-danger',
                                     disabled: accountToggleBusy,
                                     title: L.accountDisabledDone,
-                                    onClick: () => void toggleAccount(focusedRow.login, false),
+                                    onClick: () => void toggleAccount(focusedRow.login, false, focusedRow._pid),
                                   }, L.accountDisable))
                               : focusedRow.disabled
-                                ? h('button', { type: 'button', className: 'piac-btn piac-btn-primary', disabled: accountToggleBusy, onClick: () => void toggleAccount(focusedRow.login, true) }, L.accountEnable)
-                                : h('button', { type: 'button', className: 'piac-btn piac-btn-primary', disabled: Boolean(switchTarget), onClick: () => void switchAccount(focusedRow.login) }, L.accountsSwitch),
+                                 ? h('button', { type: 'button', className: 'piac-btn piac-btn-primary', disabled: accountToggleBusy, onClick: () => void toggleAccount(focusedRow.login, true, focusedRow._pid) }, L.accountEnable)
+                                 : h('button', { type: 'button', className: 'piac-btn piac-btn-primary', disabled: Boolean(switchTarget), onClick: () => void switchAccount(focusedRow.login, focusedRow._pid) }, L.accountsSwitch),
                             h('button', { type: 'button', className: 'piac-btn piac-btn-danger', onClick: () => setRemoveConfirm(focusedRow.login) }, L.accountsRemove)))),
                   focusedView?.cached ? h('div', { className: 'piac-note' }, L.accountsCachedNotice(fmtDateTime(focusedView.updatedAt))) : null,
                   h('div', { className: 'piac-bento' },
@@ -1280,7 +1451,9 @@ window.__ModuleLoader__.load({
                                 pct !== null ? h('div', { className: 'piac-bar' }, h('div', { className: `piac-bar-fill ${lvl === 'ok' ? '' : lvl}`, style: { width: `${pct}%` } })) : null,
                                 m.resetAt ? h('div', { className: 'piac-note', style: { fontSize: '11px', marginTop: '4px' } }, `${L.quotaReset} ${fmtDateTime(m.resetAt)}`) : null)
                             }))
-                        : h('div', { className: 'piac-note' }, L.quotaNoData)),
+                        : focusedView?.account?.quotaNote
+                          ? h('div', { className: 'piac-note' }, focusedView.account.quotaNote)
+                          : h('div', { className: 'piac-note' }, L.quotaNoData)),
                     h('section', { className: 'piac-bento-card' },
                       h('div', { className: 'piac-section-title' }, L.connectionTitle),
                       h('div', { className: 'piac-grid' },
@@ -1308,6 +1481,10 @@ window.__ModuleLoader__.load({
           h('div', { className: 'piac-note', style: { textAlign: 'center' } }, L.footnote)),
         showLogin ? h(LoginModal, {
           providerId: currentProviderId,
+          // 品牌组入口：弹窗内可切换登录方式（订阅 OAuth / API Key），
+          // 每个成员各自的凭据与路由互不影响。
+          members: activeBrandEntry ? activeBrandEntry.members : null,
+          brandLabel: activeBrandEntry ? activeBrandEntry.label : null,
           providerStatus: pStatus,
           onClose: outcome => {
             setShowLogin(false)

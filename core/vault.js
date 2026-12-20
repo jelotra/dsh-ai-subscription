@@ -53,6 +53,30 @@ export function isUsableOAuthGrant(record) {
   )
 }
 
+/** API Key 凭据：DSH 的 credentials-local 把 api-key 存为 {kind:'api-key', key} 顶层记录。 */
+export function isUsableApiKeyGrant(record) {
+  return Boolean(record && record.kind === 'api-key' && typeof record.key === 'string' && record.key.length > 0)
+}
+
+export function isUsableGrant(record) {
+  return isUsableOAuthGrant(record) || isUsableApiKeyGrant(record)
+}
+
+/** 内存中的 grant → DSH 凭据记录形状（api-key 走顶层 key，oauth 走 grant payload）。 */
+function toActiveRecord(grant) {
+  if (grant && grant.type === 'api_key' && typeof grant.key === 'string' && grant.key.length > 0) {
+    return { kind: 'api-key', key: grant.key }
+  }
+  return { kind: 'grant', payload: grant }
+}
+
+function grantIdentity(grant) {
+  if (!grant) return null
+  // 裸 grant（type:'api_key'）与 DSH 原生记录（kind:'api-key'）都按 key 识别。
+  if (grant.type === 'api_key' || grant.kind === 'api-key') return typeof grant.key === 'string' ? `key:${grant.key}` : null
+  return typeof grant.refresh === 'string' ? grant.refresh : null
+}
+
 export function accessRemainingMs(record) {
   const payload = record?.kind === 'grant' ? record.payload : undefined
   if (!payload || payload.type !== 'oauth' || typeof payload.expires !== 'number') return 0
@@ -60,6 +84,9 @@ export function accessRemainingMs(record) {
 }
 
 export function grantSummary(record) {
+  if (isUsableApiKeyGrant(record)) {
+    return { hasKey: true, keyPrefix: record.key.slice(0, 4) + '…' }
+  }
   const payload = record?.kind === 'grant' ? record.payload : undefined
   if (!payload || payload.type !== 'oauth') return null
   return {
@@ -89,10 +116,17 @@ export function createProviderVault(providerId, providerSlug = providerId) {
   const commitActiveGrant = async (ctx, grant) => {
     const credentials = credentialsOf(ctx)
     const previous = await credentials.readRecord(recordKey)
-    if (previous && previous.kind === 'grant' && previous.payload && previous.payload.type !== 'oauth') {
-      throw new Error(`凭据记录 ${recordKey} 已存在且不是 OAuth grant，已拒绝覆盖`)
+    if (previous && previous.kind === 'grant' && previous.payload && previous.payload.type !== 'oauth' && previous.payload.type !== 'api_key') {
+      throw new Error(`凭据记录 ${recordKey} 已存在且不是受支持的凭据类型，已拒绝覆盖`)
     }
-    await credentials.modifyRecord(recordKey, () => ({ kind: 'grant', payload: grant }))
+    await credentials.modifyRecord(recordKey, () => toActiveRecord(grant))
+  }
+
+  /** 写入 DSH 原生 api-key 记录 {kind:'api-key', key}，让 llm-pi-ai 直接读取。 */
+  const commitActiveApiKey = async (ctx, key) => {
+    if (typeof key !== 'string' || key.length === 0) throw new Error('API Key 不能为空')
+    const credentials = credentialsOf(ctx)
+    await credentials.modifyRecord(recordKey, () => ({ kind: 'api-key', key }))
   }
 
   const deleteActiveRecord = async ctx => {
@@ -106,7 +140,10 @@ export function createProviderVault(providerId, providerSlug = providerId) {
     const credentials = credentialsOf(ctx)
     const current = await credentials.readRecord(recordKey)
     if (current) {
-      await credentials.modifyRecord(mirrorKey, () => ({ kind: 'grant', payload: current.payload }))
+      const mirrored = current.kind === 'api-key'
+        ? { kind: 'api-key', key: current.key }
+        : { kind: 'grant', payload: current.payload }
+      await credentials.modifyRecord(mirrorKey, () => mirrored)
     } else if (typeof credentials.deleteRecord === 'function') {
       await credentials.deleteRecord(mirrorKey)
     } else {
@@ -146,7 +183,12 @@ export function createProviderVault(providerId, providerSlug = providerId) {
     const stored = await credentials.readRecord(archiveRecordKey(providerSlug, login))
     if (stored?.kind !== 'grant') return undefined
     const payload = stored.payload
-    if (!payload || typeof payload !== 'object' || payload.grant?.type !== 'oauth') return undefined
+    // slug 前缀可能互为前缀（openai / openai-codex），必须按归档 meta 的
+    // providerId 精确校验归属，否则 openai 会把 openai-codex 的归档误认。
+    const ownerId = payload?.meta?.providerId
+    if (typeof ownerId === 'string' && ownerId !== providerId) return undefined
+    const grantType = payload?.grant?.type
+    if (!payload || typeof payload !== 'object' || (grantType !== 'oauth' && grantType !== 'api_key')) return undefined
     const meta = payload.meta && typeof payload.meta === 'object' ? payload.meta : {}
     return {
       grant: payload.grant,
@@ -168,11 +210,11 @@ export function createProviderVault(providerId, providerSlug = providerId) {
     const record = await readAccountRecord(ctx, login)
     if (!record) throw new Error(`账号库中没有 ${login} 的存档`)
     const grant = grantOverride ?? record.grant
-    await credentials.modifyRecord(recordKey, () => ({ kind: 'grant', payload: grant }))
+    await credentials.modifyRecord(recordKey, () => toActiveRecord(grant))
     return { grant, meta: record.meta }
   }
 
-  const listAccounts = async (ctx, { activeRefresh = null } = {}) => {
+  const listAccounts = async (ctx, { activeRefresh = null, activeIdentity = null } = {}) => {
     const credentials = credentialsOf(ctx)
     if (typeof credentials.listRecords !== 'function') return []
     const entries = await credentials.listRecords()
@@ -187,7 +229,12 @@ export function createProviderVault(providerId, providerSlug = providerId) {
       if (stored?.kind !== 'grant') continue
       const payload = stored.payload
       const grant = payload?.grant
-      if (!grant || grant.type !== 'oauth') continue
+      // 前缀匹配会扫到更长的兄弟 slug（acct-openai- 命中 acct-openai-codex-*），
+      // 归档 meta.providerId 是唯一可靠的归属标记。
+      const ownerId = payload?.meta?.providerId
+      if (typeof ownerId === 'string' && ownerId !== providerId) continue
+      const grantType = grant?.type
+      if (!grant || (grantType !== 'oauth' && grantType !== 'api_key')) continue
       const meta = payload?.meta && typeof payload.meta === 'object' ? payload.meta : {}
       const login = typeof meta.login === 'string' && meta.login ? meta.login : key.slice(prefix.length)
       const enabledCount = Array.isArray(grant.availableModelIds) ? grant.availableModelIds.length : null
@@ -205,7 +252,9 @@ export function createProviderVault(providerId, providerSlug = providerId) {
         expiresAt: Number.isFinite(grant.expires) ? grant.expires : null,
         archivedAt: Number.isFinite(meta.archivedAt) ? meta.archivedAt : null,
         lastUsedAt: Number.isFinite(meta.lastUsedAt) ? meta.lastUsedAt : (Number.isFinite(meta.archivedAt) ? meta.archivedAt : null),
-        active: Boolean(activeRefresh && typeof grant.refresh === 'string' && grant.refresh === activeRefresh),
+        active: Boolean(activeIdentity
+          ? grantIdentity(grant) === activeIdentity
+          : (activeRefresh && typeof grant.refresh === 'string' && grant.refresh === activeRefresh)),
       })
     }
     accounts.sort((a, b) => Number(b.active) - Number(a.active) || (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0))
@@ -226,6 +275,14 @@ export function createProviderVault(providerId, providerSlug = providerId) {
     return dup?.login ?? null
   }
 
+  const findDuplicateIdentityLogin = async (ctx, login, identity) => {
+    if (!identity) return null
+    const accounts = await listAccounts(ctx, { activeIdentity: identity })
+    const target = typeof login === 'string' ? login.trim().toLowerCase() : ''
+    const dup = accounts.find(a => a.active && a.login.trim().toLowerCase() !== target)
+    return dup?.login ?? null
+  }
+
   return {
     recordKey,
     mirrorKey,
@@ -240,5 +297,7 @@ export function createProviderVault(providerId, providerSlug = providerId) {
     listAccounts,
     findAccountLoginByRefresh,
     findDuplicateRefreshLogin,
+    findDuplicateIdentityLogin,
+    grantIdentityOf: grantIdentity,
   }
 }

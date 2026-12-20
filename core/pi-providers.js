@@ -46,10 +46,10 @@ export const PI_BUILTIN_PROVIDERS = Object.freeze([
   provider('opencode-go', 'OpenCode Go', PI_KIND.SUBSCRIPTION, 'runtime'),
 
   // ---- API-key / gateway providers: usable in pi-ai, out of scope for this OAuth connector ----
-  provider('openai', 'OpenAI', PI_KIND.API_KEY, 'runtime'),
+  provider('openai', 'OpenAI', PI_KIND.API_KEY, 'runtime', PI_SUPPORT.READY),
   provider('anthropic', 'Anthropic', PI_KIND.API_KEY, 'runtime'),
   provider('azure', 'Azure OpenAI', PI_KIND.API_KEY, 'remote'),
-  provider('google', 'Google Gemini', PI_KIND.API_KEY, 'runtime'),
+  provider('google', 'Google Gemini', PI_KIND.API_KEY, 'runtime', PI_SUPPORT.READY),
   provider('google-vertex', 'Google Vertex AI', PI_KIND.API_KEY, 'remote'),
   provider('amazon-bedrock', 'Amazon Bedrock', PI_KIND.API_KEY, 'remote'),
   provider('deepseek', 'DeepSeek', PI_KIND.API_KEY, 'runtime'),

@@ -96,7 +96,15 @@ function loadClient({ slotKind, entries = [], fetchImpl, stateful = false } = {}
     },
   }
   api.apply(ctx)
-  return { registrations, injections, listeners, resetState: () => { stateIndex = 0 } }
+  return {
+    registrations,
+    injections,
+    listeners,
+    resetState: () => { stateIndex = 0 },
+    // 手动调用树内函数组件（stub 不自动展开）时，用一段独立槽位模拟该组件自己的 state。
+    seekState: idx => { stateIndex = idx },
+    stateSlots,
+  }
 }
 
 function textOf(node) {
@@ -195,7 +203,27 @@ function labelRegistration(registrations, index = 0) {
 }
 
 // Own-provider rows read the connector status endpoint.
+const findButtonByText = (node, text) => {
+  if (!node || typeof node !== 'object') return null
+  if (typeof node.type === 'string' && node.type === 'button' && textOf(node).includes(text)) return node
+  for (const child of node.children) {
+    const hit = findButtonByText(child, text)
+    if (hit) return hit
+  }
+  return null
+}
+const findComponent = (node, name) => {
+  if (!node || typeof node !== 'object') return null
+  if (typeof node.type === 'function' && node.type.name === name) return node
+  for (const child of node.children) {
+    const hit = findComponent(child, name)
+    if (hit) return hit
+  }
+  return null
+}
 const statusPayload = {
+  version: '0.0.1-rc.1',
+  providerOrder: ['github-copilot', 'openai-codex', 'openai', 'google'],
   providers: {
     'github-copilot': {
       modelFacts: {
@@ -215,6 +243,9 @@ const statusPayload = {
       },
       modelPreferences: {},
     },
+    'openai-codex': { displayName: 'OpenAI Codex', authMethods: ['device-code'], accounts: [], enabled: true, record: { usable: false } },
+    'openai': { displayName: 'OpenAI', authMethods: ['api-key'], accounts: [], enabled: true, record: { usable: false } },
+    'google': { displayName: 'Google Gemini', authMethods: ['api-key'], accounts: [], enabled: true, record: { usable: false } },
   },
 }
 {
@@ -356,6 +387,153 @@ const statusPayload = {
   assert.equal(chips.filter(chip => chip.props.className.includes('ready')).length, 2)
   assert.equal(chips.filter(chip => chip.props.className.includes('wip')).length, 1)
   assert.equal(chips.filter(chip => chip.props.disabled).length, 1, 'WIP chip is disabled')
+}
+
+// ---- add-account modal renders without crashing (brand group + single) ----
+{
+  const payload = {
+    version: '0.0.1-rc.1',
+    providerOrder: ['github-copilot', 'openai-codex', 'openai', 'google'],
+    providers: {
+      'github-copilot': { displayName: 'GitHub Copilot', authMethods: ['device-code'], accounts: [], enabled: true, record: { usable: true } },
+      'openai-codex': { displayName: 'OpenAI Codex', authMethods: ['device-code'], accounts: [{ login: 'allureyc', active: true }], activeLogin: 'allureyc', enabled: true, record: { usable: true }, account: { login: 'allureyc', meters: [] } },
+      'openai': { displayName: 'OpenAI', authMethods: ['api-key'], accounts: [], enabled: true, record: { usable: false } },
+      'google': { displayName: 'Google Gemini', authMethods: ['api-key'], accounts: [], enabled: true, record: { usable: false } },
+    },
+    piProviders: [],
+  }
+  const fetchImpl = async () => ({ ok: true, status: 200, text: async () => JSON.stringify(payload) })
+  const { registrations, resetState } = loadClient({ slotKind: 'single', entries: [], fetchImpl, stateful: true })
+  const Panel = registrations.find(r => r.defn.name === 'main').component
+  resetState()
+  const base = Panel({})
+  await new Promise(resolve => setTimeout(resolve, 10))
+  // 状态异步到位后重渲染，dock 才显示「+ 添加账号」。
+  resetState()
+  const loaded = Panel({})
+
+  const findButtonByText = (node, text) => {
+    if (!node || typeof node !== 'object') return null
+    if (typeof node.type === 'string' && node.type === 'button' && textOf(node).includes(text)) return node
+    for (const child of node.children) {
+      const hit = findButtonByText(child, text)
+      if (hit) return hit
+    }
+    return null
+  }
+  const findComponent = (node, name) => {
+    if (!node || typeof node !== 'object') return null
+    if (typeof node.type === 'function' && node.type.name === name) return node
+    for (const child of node.children) {
+      const hit = findComponent(child, name)
+      if (hit) return hit
+    }
+    return null
+  }
+
+  // 先切到 OpenAI 品牌组 chip，dock 才有聚合账号与「+ 添加账号」。
+  const openaiChip = findButtonByText(loaded, 'OpenAI')
+  assert.ok(openaiChip?.props?.onClick, 'OpenAI brand chip is clickable')
+  openaiChip.props.onClick()
+  resetState()
+  const brandPanel = Panel({})
+  const addBtn = findButtonByText(brandPanel, '添加账号')
+  assert.ok(addBtn?.props?.onClick, 'add-account button is clickable')
+  addBtn.props.onClick()
+  resetState()
+  const withModal = Panel({})
+  const modalNode = findComponent(withModal, 'LoginModal')
+  assert.ok(modalNode, 'add-account opens the LoginModal for the brand group')
+  const rendered = modalNode.type(modalNode.props)
+  assert.ok(classesOf(rendered).has('piac-modal'), 'brand modal renders its frame')
+  assert.ok(textOf(rendered).includes('OAuth'), 'brand modal shows the OAuth mode tab')
+  assert.ok(textOf(rendered).includes('API Key'), 'brand modal shows the API Key mode tab')
+
+  // 单 provider（GitHub Copilot，仅 OAuth）的添加账号弹窗。
+  const copilotTab = (() => {
+    let found = null
+    const walk = node => {
+      if (!node || typeof node !== 'object' || found) return
+      if (typeof node.type === 'string' && node.type === 'button' && textOf(node).includes('GitHub Copilot')) found = node
+      for (const child of node.children) walk(child)
+    }
+    walk(withModal)
+    return found
+  })()
+  copilotTab?.props?.onClick?.()
+  resetState()
+  const copilotPanel = Panel({})
+  const copilotAdd = findButtonByText(copilotPanel, '添加账号') ?? findButtonByText(copilotPanel, '登录账号')
+  assert.ok(copilotAdd?.props?.onClick, 'copilot add-account button is clickable')
+  copilotAdd.props.onClick()
+  resetState()
+  const copilotModalNode = findComponent(Panel({}), 'LoginModal')
+  assert.ok(copilotModalNode, 'single-provider add-account opens the modal')
+  assert.doesNotThrow(() => copilotModalNode.type(copilotModalNode.props), 'single-provider modal renders')
+}
+
+// 单 provider（Google，仅 API Key）：填 Key 点添加，必须发出 login-api-key 请求。
+{
+  const findPasswordInput = node => {
+    let found = null
+    const walk = n => {
+      if (!n || typeof n !== 'object' || found) return
+      if (typeof n.type === 'string' && n.type === 'input' && n.props?.type === 'password') found = n
+      for (const child of n.children) walk(child)
+    }
+    walk(node)
+    return found
+  }
+  const posts = []
+  const { registrations: regG, resetState: resetG, seekState } = loadClient({
+    slotKind: 'single',
+    entries: [],
+    stateful: true,
+    fetchImpl: async (url, init) => {
+      if (String(url).includes('/action')) {
+        posts.push({ url: String(url), body: init?.body })
+        return { ok: true, status: 200, text: async () => JSON.stringify({ status: 'ok', login: 'work' }) }
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(statusPayload) }
+    },
+  })
+  const PanelG = regG.find(r => r.defn.name === 'main').component
+  resetG()
+  const baseG = PanelG({})
+  await new Promise(resolve => setTimeout(resolve, 10))
+  // 先切到 Google chip，dock 里才是 Google 的添加入口（无账号 → 文本「登录账号」）。
+  resetG()
+  const loadedG = PanelG({})
+  const googleChip = findButtonByText(loadedG, 'Google Gemini')
+  assert.ok(googleChip?.props?.onClick, 'google chip is clickable')
+  googleChip.props.onClick()
+  resetG()
+  const googlePanel = PanelG({})
+  const openBtnG = findButtonByText(googlePanel, '登录账号') ?? findButtonByText(googlePanel, '添加账号')
+  assert.ok(openBtnG?.props?.onClick, 'google add-account entry is clickable')
+  openBtnG.props.onClick()
+  resetG()
+  const mountG = PanelG({})
+  const modalG = findComponent(mountG, 'LoginModal')
+  assert.ok(modalG, 'google provider mounts a LoginModal')
+  assert.equal(modalG.props.providerId, 'google', 'mounted modal belongs to the google provider')
+  // 直接用 mount props 调用（stub 的 useState 槽位与 mount 渲染同序）。
+  seekState(1000)
+  const gModal = modalG.type(modalG.props)
+  const keyInput = findPasswordInput(gModal)
+  assert.ok(keyInput?.props?.onChange, 'API Key input is wired')
+  keyInput.props.onChange({ target: { value: 'sk-gtest-123' } })
+  seekState(1000)
+  const filled = modalG.type(modalG.props)
+  const addBtn = findButtonByText(filled, '添加 API Key')
+  assert.ok(addBtn && !addBtn.props.disabled, 'add button enables after entering a key')
+  await addBtn.props.onClick()
+  const actionPost = posts.find(p => String(p.url).includes('/action'))
+  assert.ok(actionPost, 'clicking add issues the action request')
+  const sent = JSON.parse(actionPost.body ?? '{}')
+  assert.equal(sent.action, 'login-api-key', 'action is login-api-key')
+  assert.equal(sent.providerId, 'google', 'providerId routes to the google member')
+  assert.equal(sent.key, 'sk-gtest-123', 'typed key is sent')
 }
 
 console.log('render-test: model label seat + label rendering + builtin provider dropdown OK')

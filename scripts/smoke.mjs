@@ -5,9 +5,10 @@ import path from 'node:path'
 
 import { loadAllPreferences, saveProviderPreferences, getProviderPreferences, selectEnabledModelIds } from '../core/prefs.js'
 import { loadAllCache, persistAllCache, sanitizeAccountView } from '../core/cache.js'
-import { archiveRecordKey, activeMirrorKey, piAiRecordKey } from '../core/vault.js'
+import { archiveRecordKey, activeMirrorKey, isUsableApiKeyGrant, isUsableGrant, isUsableOAuthGrant, piAiRecordKey } from '../core/vault.js'
 import { baseUrlFromToken, normalizeDomain, toMeter } from '../providers/github-copilot.js'
 import { buildCodexModelsUrl, CODEX_CLIENT_VERSION, extractCodexIdentity, formatCodexModelName, openaiCodexAdapter, parseCodexModelsResponse, parseCodexUsage } from '../providers/openai-codex.js'
+import { createGoogleModelProbe, resetProbeCacheForTests } from '../providers/google-probe.js'
 import { normalizeEffortList, pickSupportedEffort, reasoningEffortsFromFact } from '../core/reasoning.js'
 import { CATALOG_STRATEGIES, createInstalledCatalogFetcher, intersectCatalog, mergeInstalledCatalog, resolveCatalogByStrategy } from '../core/catalog.js'
 import { getPiProvider, PI_BUILTIN_PROVIDERS, readyPiProviders } from '../core/pi-providers.js'
@@ -33,6 +34,16 @@ check('vault keys strictly follow two-segment <scope>/<id> grammar', () => {
   assert.ok(valid.test(activeMirrorKey('github-copilot')))
   assert.ok(valid.test(archiveRecordKey('github-copilot', 'Allureyc')))
   assert.ok(valid.test(archiveRecordKey('openai-codex', 'user.name+1')))
+})
+
+check('vault recognizes api-key records alongside oauth grants', () => {
+  const apiKeyRecord = { kind: 'api-key', key: 'sk-test-123' }
+  assert.equal(isUsableApiKeyGrant(apiKeyRecord), true)
+  assert.equal(isUsableGrant(apiKeyRecord), true)
+  assert.equal(isUsableOAuthGrant(apiKeyRecord), false)
+  assert.equal(isUsableApiKeyGrant({ kind: 'api-key', key: '' }), false)
+  assert.equal(isUsableApiKeyGrant({ kind: 'grant', payload: { type: 'oauth', refresh: 'r', access: 'a' } }), false)
+  assert.equal(isUsableGrant({ kind: 'grant', payload: { type: 'oauth', refresh: 'r', access: 'a' } }), true)
 })
 
 check('preferences partition cleanly per providerId', () => {
@@ -189,6 +200,63 @@ async function checkAsync(name, fn) {
     process.exitCode = 1
   }
 }
+
+await checkAsync('google probe classifies availability via countTokens with generateContent fallback', async () => {
+  resetProbeCacheForTests()
+  const fetchImpl = async (url) => {
+    const target = String(url)
+    const respond = (status, message) => ({ ok: status < 400, status, text: async () => JSON.stringify({ error: { message } }) })
+    // 联通预检：models 列表端点可达即通过（任何状态码都算网络通）。
+    if (target.includes('/models?pageSize=1')) return respond(200)
+    if (target.includes('gemini-ok:countTokens')) return respond(200)
+    if (target.includes('gemini-retired:countTokens')) return respond(404, 'This model models/gemini-retired is no longer available to new users.')
+    // image 模型不支持 countTokens（歧义 404），但 generateContent 探测可用。
+    if (target.includes('gemini-image:countTokens')) return respond(404, 'not found for API version v1beta, or is not supported for countTokens.')
+    if (target.includes('gemini-image:generateContent')) return respond(200)
+    // 歧义 404 且 generateContent 也 404 —— 账号确实不可用。
+    if (target.includes('gemini-gated:countTokens')) return respond(404, 'not found for API version v1beta, or is not supported for countTokens.')
+    if (target.includes('gemini-gated:generateContent')) return respond(404, 'You do not have access to this model.')
+    // 网络类失败（429/网络错误）—— 模型必须保留。
+    if (target.includes('gemini-ratelimited:countTokens')) return respond(429, 'Resource exhausted.')
+    // 代理/中间层空 body 403 —— 不是 Google 资格答复，必须保留。
+    if (target.includes('gemini-proxy403:countTokens')) return { ok: false, status: 403, text: async () => '' }
+    if (target.includes('gemini-proxy403:generateContent')) return { ok: false, status: 403, text: async () => '' }
+    throw new Error('boom')
+  }
+  const probe = createGoogleModelProbe({ fetchImpl, intervalMs: 0 })
+  const result = await probe(
+    ['gemini-ok', 'gemini-retired', 'gemini-image', 'gemini-gated', 'gemini-ratelimited', 'gemini-netfail', 'gemini-proxy403'],
+    'sk-probe-test',
+  )
+  assert.deepEqual(result.availableIds, ['gemini-ok', 'gemini-image'])
+  assert.deepEqual([...result.unavailable.keys()].sort(), ['gemini-gated', 'gemini-retired'])
+  assert.ok(result.unavailable.get('gemini-retired').includes('不再对新账号开放'))
+  // 网络类不确定的模型保留在列表里（不因网络抖动误删）。
+  assert.deepEqual(result.inconclusiveIds, ['gemini-ratelimited', 'gemini-netfail', 'gemini-proxy403'])
+  // 缓存命中：第二次探测仅发 1 次预检（联通检测），模型判定全部走缓存。
+  let calls = 0
+  const countingProbe = createGoogleModelProbe({ fetchImpl: async () => { calls++; return { ok: true, status: 200, text: async () => '' } }, intervalMs: 0 })
+  await countingProbe(['gemini-ok'], 'sk-probe-test')
+  assert.equal(calls, 1, 'only the connectivity preflight runs; model verdicts come from cache')
+})
+
+await checkAsync('google probe short-circuits on unreachable network, keeping all models', async () => {
+  resetProbeCacheForTests()
+  let probedModels = 0
+  const probe = createGoogleModelProbe({
+    fetchImpl: async () => {
+      probedModels++
+      throw new Error('connect ECONNREFUSED')
+    },
+    intervalMs: 0,
+  })
+  const result = await probe(['gemini-a', 'gemini-b'], 'sk-net-test')
+  assert.equal(result.unreachable, true)
+  assert.match(result.unreachableReason, /ECONNREFUSED/)
+  assert.deepEqual(result.inconclusiveIds, ['gemini-a', 'gemini-b'])
+  // 预检失败后不再逐模型探测（1 次预检请求，而非 N×2 次超时等待）。
+  assert.equal(probedModels, 1)
+})
 
 await checkAsync('catalog fetcher records diagnostics when the llm service is unavailable', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'piac-diag-fetch-'))
@@ -413,7 +481,7 @@ check('pi builtin provider registry is complete and every entry declares a valid
   for (const entry of PI_BUILTIN_PROVIDERS) {
     assert.ok(strategies.has(entry.catalogSource), `${entry.id} has unknown catalogSource`)
   }
-  assert.deepEqual(readyPiProviders().map(entry => entry.id), ['github-copilot', 'openai-codex'])
+  assert.deepEqual(readyPiProviders().map(entry => entry.id), ['github-copilot', 'openai-codex', 'openai', 'google'])
   assert.equal(getPiProvider('github-copilot').catalogSource, 'remote')
   assert.equal(getPiProvider('openai-codex').catalogSource, 'account')
   assert.equal(getPiProvider('not-a-provider'), null)

@@ -89,7 +89,11 @@ export function apply(ctx, config = {}) {
   const adapters = Array.isArray(config?.adapters) && config.adapters.length > 0 ? config.adapters : DEFAULT_ADAPTERS
   const runtimes = new Map()
   for (const adapter of adapters) {
-    runtimes.set(adapter.id, createProviderRuntime({ ctx, adapter, dataDir, sharedState }))
+    runtimes.set(adapter.id, createProviderRuntime({
+      ctx, adapter, dataDir, sharedState,
+      // 测试可用短 TTL 验证联动；生产默认 2 分钟。
+      quotaTtlMs: config?.quotaTtlMs,
+    }))
   }
 
   const buildFullSnapshot = async () => {

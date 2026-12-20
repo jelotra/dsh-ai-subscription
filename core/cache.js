@@ -11,6 +11,8 @@ function sanitizeQuotaMeter(meter) {
     label: typeof meter.label === 'string' ? meter.label : meter.id,
     kind: typeof meter.kind === 'string' ? meter.kind : 'requests',
     unlimited: meter.unlimited === true,
+    overage: meter.overage === true,
+    overagePermitted: meter.overagePermitted === true,
     entitlement: Number(meter.entitlement) || 0,
     remaining: Number(meter.remaining) || 0,
     percentRemaining: Number.isFinite(Number(meter.percentRemaining)) ? Number(meter.percentRemaining) : null,

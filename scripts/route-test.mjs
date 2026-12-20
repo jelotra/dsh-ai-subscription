@@ -15,6 +15,7 @@ const providerRows = new Map()
 const savedSelections = []
 const webRoutes = new Map()
 const disposers = []
+const fetchAccountCounts = new Map()
 
 const fakeCredentials = {
   async readRecord(key) { return memoryStore.get(key) },
@@ -110,6 +111,7 @@ const makeFakeAdapter = (id, displayName, modelsByRefresh, options = {}) => ({
     return { ...grant, expires: Date.now() + 3_600_000 }
   },
   async fetchAccount(grant) {
+    fetchAccountCounts.set(id, (fetchAccountCounts.get(id) ?? 0) + 1)
     const login = grant.refresh === 'rft_alice' ? 'alice' : (grant.refresh.includes('empty') ? 'free-user' : (grant.refresh === 'rft_codex_dev' ? 'dev' : `${id}-user`))
     return {
       login,
@@ -148,7 +150,8 @@ const adapters = [
   makeFakeAdapter('pi-runtime', 'Pi Runtime', {}, { catalogSource: 'runtime' }),
 ]
 
-apply(ctx, { adapters })
+// TTL 设短：让「快照路径触发额度刷新」在测试里可观测（生产由 apply 默认 2 分钟兜底）。
+apply(ctx, { adapters, quotaTtlMs: 0 })
 
 const server = http.createServer((req, res) => {
   const handler = webRoutes.get(req.url)
@@ -427,6 +430,18 @@ check('switching back to the re-enabled account re-registers the route', () => {
   assert.equal(swBack.status, 'ok')
   assert.equal(swBack.snapshot.providers['openai-codex'].activeLogin, 'dev')
   assert.equal(providerRows.has('openai-codex'), true)
+})
+
+// Fix 1 回归：/status 快照路径必须触发过期额度刷新，否则面板永远停在首次登录的值。
+const codexFetchesBefore = fetchAccountCounts.get('openai-codex') ?? 0
+await getStatus()
+await new Promise(resolve => setTimeout(resolve, 20))
+const codexFetchesAfter = fetchAccountCounts.get('openai-codex') ?? 0
+check('status snapshot triggers stale quota refresh so the panel can update', () => {
+  assert.ok(
+    codexFetchesAfter > codexFetchesBefore,
+    `expected fetchAccount to be called by /status (before=${codexFetchesBefore}, after=${codexFetchesAfter})`,
+  )
 })
 
 for (const d of disposers) { try { d() } catch {} }

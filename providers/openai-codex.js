@@ -24,6 +24,17 @@ const REQUEST_TIMEOUT_MS = 15_000
 const CATALOG_TTL_MS = 5 * 60_000
 const CATALOG_CACHE_LIMIT = 32
 
+// `/codex/models` requires a `client_version` query parameter — without it the
+// backend answers 400. This connector is a pure OAuth client and must never
+// read a codex-cli version from the local machine, so it declares a fixed
+// identifier of its own. The value is only a client marker; the backend accepts
+// version-shaped strings from different clients (e.g. 0.111.0, 26.1007.71326).
+export const CODEX_CLIENT_VERSION = '0.166.0'
+
+export function buildCodexModelsUrl(clientVersion = CODEX_CLIENT_VERSION) {
+  return `${MODELS_ENDPOINT}?client_version=${encodeURIComponent(clientVersion)}`
+}
+
 // Account-scoped Codex model discovery is shared by every refresh path. A
 // short TTL mirrors Codex CLI's own 300s catalog cache; an account switch keys
 // a fresh entry so the picker never reuses another subscription's list.
@@ -71,26 +82,103 @@ function formatPlan(plan) {
   return names[key] ?? `ChatGPT ${plan.trim()}`
 }
 
-function windowMeter(id, label, win) {
+const CODEX_WINDOW_LABELS = {
+  18000: '5 小时滚动额度',
+  604800: '7 天周限额',
+  10800: '3 小时滚动额度',
+  86400: '24 小时滚动额度',
+}
+
+function codexWindowLabel(seconds, fallback) {
+  if (Number.isFinite(seconds) && seconds > 0) {
+    if (CODEX_WINDOW_LABELS[seconds]) return CODEX_WINDOW_LABELS[seconds]
+    if (seconds % 86400 === 0) return `${seconds / 86400} 天滚动额度`
+    if (seconds % 3600 === 0) return `${seconds / 3600} 小时滚动额度`
+    return `${Math.round(seconds / 60)} 分钟滚动额度`
+  }
+  return fallback
+}
+
+function codexResetAt(win, now) {
+  if (!win || typeof win !== 'object') return null
+  if (typeof win.reset_at === 'number' && Number.isFinite(win.reset_at)) {
+    return new Date(win.reset_at * 1000).toISOString()
+  }
+  if (typeof win.reset_at === 'string') return win.reset_at
+  const after = Number(win.reset_after_seconds)
+  if (Number.isFinite(after) && after >= 0) return new Date(now + after * 1000).toISOString()
+  return null
+}
+
+function windowMeter(id, win, { labelHint = '', namePrefix = '', now = Date.now() } = {}) {
   if (!win || typeof win !== 'object') return null
   const used = Number(win.used_percent)
   if (!Number.isFinite(used)) return null
   const remaining = Math.max(0, Math.min(100, Math.round(100 - used)))
-  const resetAt = typeof win.reset_at === 'number' && Number.isFinite(win.reset_at)
-    ? new Date(win.reset_at * 1000).toISOString()
-    : (typeof win.reset_at === 'string' ? win.reset_at : null)
+  const seconds = Number(win.limit_window_seconds)
+  const windowLabel = codexWindowLabel(Number.isFinite(seconds) ? seconds : null, labelHint)
   return {
     id,
-    label,
+    label: namePrefix ? `${namePrefix} · ${windowLabel}` : windowLabel,
     kind: 'percent',
     unlimited: false,
     entitlement: 100,
     remaining,
     percentRemaining: remaining,
-    resetAt,
+    resetAt: codexResetAt(win, now),
     hasQuota: true,
     tokenBasedBilling: false,
   }
+}
+
+/**
+ * 解析 Codex `/backend-api/wham/usage`。该端点未文档化，字段随版本浮动：
+ * 重置时间可能是 reset_at（Unix 秒）或 reset_after_seconds（剩余秒），
+ * 窗口时长由 limit_window_seconds 给出，模型专属额度在 additional_rate_limits[]，
+ * 积分余额在 credits。任何单项字段缺失都不拖垮整个快照。
+ */
+export function parseCodexUsage(body, now = Date.now()) {
+  const planType = typeof body?.plan_type === 'string' ? body.plan_type : null
+  const rl = body?.rate_limit && typeof body.rate_limit === 'object' ? body.rate_limit : {}
+  const meters = [
+    windowMeter('window_5h', rl.primary_window, { labelHint: '5 小时滚动额度', now }),
+    windowMeter('window_7d', rl.secondary_window, { labelHint: '7 天周限额', now }),
+  ].filter(Boolean)
+
+  const additional = Array.isArray(body?.additional_rate_limits) ? body.additional_rate_limits : []
+  for (let i = 0; i < additional.length; i++) {
+    const entry = additional[i]
+    if (!entry || typeof entry !== 'object') continue
+    const name = typeof entry.limit_name === 'string' && entry.limit_name.trim()
+      ? entry.limit_name.trim()
+      : (typeof entry.metered_feature === 'string' ? entry.metered_feature : `附加额度 ${i + 1}`)
+    const arl = entry.rate_limit && typeof entry.rate_limit === 'object' ? entry.rate_limit : {}
+    const primary = windowMeter(`additional_${i}_p`, arl.primary_window, { labelHint: '5 小时滚动额度', namePrefix: name, now })
+    const secondary = windowMeter(`additional_${i}_s`, arl.secondary_window, { labelHint: '7 天周限额', namePrefix: name, now })
+    if (primary) meters.push(primary)
+    if (secondary) meters.push(secondary)
+  }
+
+  const credits = body?.credits && typeof body.credits === 'object' ? body.credits : null
+  if (credits) {
+    const unlimited = credits.unlimited === true
+    const balance = Number(credits.balance)
+    if (unlimited || Number.isFinite(balance)) {
+      meters.push({
+        id: 'credits',
+        label: '积分余额',
+        kind: 'credits',
+        unlimited,
+        entitlement: 0,
+        remaining: unlimited ? 0 : Math.max(0, balance),
+        percentRemaining: null,
+        resetAt: null,
+        hasQuota: true,
+        tokenBasedBilling: true,
+      })
+    }
+  }
+  return { planType, meters }
 }
 
 /** Human-readable fallback for a backend row without display_name. */
@@ -158,6 +246,8 @@ export const openaiCodexAdapter = {
   displayName: 'OpenAI Codex',
   shortName: 'Codex',
   authMethods: ['device-code'],
+  // Injectable so tests can exercise the URL without touching a real account.
+  clientVersion: CODEX_CLIENT_VERSION,
   // The Codex backend account catalog is authoritative for what a ChatGPT
   // subscription can actually serve. core still intersects it with pi-ai's
   // installed catalog so only models both sides know get a route.
@@ -283,9 +373,11 @@ export const openaiCodexAdapter = {
     }
   },
 
-  async fetchAccount(grant, signal) {
+  async fetchAccount(grant, signal, report) {
     const identity = extractCodexIdentity(grant.access)
-    const accountId = grant.accountId ?? identity.accountId
+    // JWT claim 的 chatgpt_account_id 才是稳定账号标识；grant.accountId 可能是
+    // org-* 工作区 ID，拿它当 ChatGPT-Account-Id 会拿到错误/空的额度。
+    const accountId = identity.accountId ?? grant.accountId
     let planRaw = identity.plan
     let meters = []
     try {
@@ -296,16 +388,18 @@ export const openaiCodexAdapter = {
       }
       const res = await requestText(USAGE_ENDPOINT, { headers, signal: requestSignal(signal) })
       if (res.status >= 200 && res.status < 300) {
-        const body = JSON.parse(res.text)
-        if (typeof body?.plan_type === 'string') planRaw = body.plan_type
-        const rl = body?.rate_limit ?? {}
-        meters = [
-          windowMeter('window_5h', '5 小时滚动额度', rl.primary_window),
-          windowMeter('window_7d', '7 天周限额', rl.secondary_window),
-        ].filter(Boolean)
+        const usage = parseCodexUsage(res.text ? JSON.parse(res.text) : {})
+        if (usage.planType) planRaw = usage.planType
+        meters = usage.meters
+      } else {
+        if (typeof report === 'function') report('订阅用量查询失败', { status: res.status })
       }
-    } catch {
-      // Usage endpoint is best-effort; keep JWT identity when unreachable.
+    } catch (error) {
+      // Usage endpoint is best-effort; keep JWT identity when unreachable,
+      // but surface the failure to diagnostics instead of swallowing silently.
+      if (typeof report === 'function') {
+        report('订阅用量查询失败', { reason: sanitizeCatalogError(error) })
+      }
     }
     return {
       login: identity.login ?? grant.loginHint ?? 'codex-user',
@@ -331,13 +425,16 @@ export const openaiCodexAdapter = {
     const headers = {
       Authorization: `Bearer ${access}`,
       Accept: 'application/json',
+      originator: 'Codex Desktop',
+      'User-Agent': 'Codex Desktop/26.1007.71326',
+      'x-openai-internal-codex-residency': 'us',
     }
-    const accountId = grant?.accountId ?? extractCodexIdentity(access).accountId
+    const accountId = extractCodexIdentity(access).accountId ?? grant?.accountId
     if (accountId) headers['ChatGPT-Account-Id'] = accountId
 
     let response
     try {
-      response = await requestText(MODELS_ENDPOINT, { headers, signal: requestSignal(signal) })
+      response = await requestText(buildCodexModelsUrl(this.clientVersion), { headers, signal: requestSignal(signal) })
     } catch (error) {
       if (cached?.value?.ids?.length) return { ...cached.value, stale: true }
       return { ids: [], facts: {}, error: sanitizeCatalogError(error) }
@@ -364,8 +461,8 @@ export const openaiCodexAdapter = {
     return catalog
   },
 
-  async verify(grant, signal) {
-    const account = await this.fetchAccount(grant, signal)
+  async verify(grant, signal, report) {
+    const account = await this.fetchAccount(grant, signal, report)
     const catalog = await this.fetchCatalog(grant, signal)
     return {
       endpoint: account.endpoint ?? CODEX_ENDPOINT,

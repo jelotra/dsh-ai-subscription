@@ -18,6 +18,11 @@ import {
 } from './vault.js'
 
 const EXPIRY_MARGIN_MS = 5 * 60_000
+// `/status` 只重发缓存快照。若快照路径不主动刷新，额度会永远停在首次登录或
+// 手动刷新的值——用户表现为「用了之后面板不联动」。默认 2 分钟刷新一次。
+const DEFAULT_QUOTA_TTL_MS = 2 * 60_000
+// 刷新失败后退避，避免每次轮询都重试造成请求风暴。
+const QUOTA_RETRY_MS = 30_000
 
 export class HttpError extends Error {
   constructor(status, message) {
@@ -41,13 +46,18 @@ function emitModelsUpdated(ctx, providerId) {
   }
 }
 
-export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
+export function createProviderRuntime({ ctx, adapter, dataDir, sharedState, quotaTtlMs }) {
+  const effectiveQuotaTtlMs = Number.isFinite(quotaTtlMs) ? quotaTtlMs : DEFAULT_QUOTA_TTL_MS
   const providerId = adapter.id
   const vault = createProviderVault(providerId, adapter.slug ?? providerId)
   const diagnostics = createDiagnostics({ dataDir, logger: ctx.logger })
   diagnostics.info(providerId, 'runtime 已创建', { dataDir: Boolean(dataDir) })
   diagnostics.persist()
   const fetchInstalledCatalog = createInstalledCatalogFetcher(ctx, diagnostics)
+  const reportUsageError = (message, detail) => {
+    diagnostics.warn(providerId, message, detail)
+    diagnostics.persist()
+  }
 
   /**
    * Resolve an adapter catalog into the final catalog used by the runtime.
@@ -80,6 +90,9 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
   let mutationChain = Promise.resolve()
   let backgroundRefresh = null
   let backgroundRefreshKey = null
+  let quotaRefreshInFlight = null
+  let quotaRefreshKey = null
+  let quotaRetryAfter = 0
 
   const state = { record: null, lastError: null }
 
@@ -447,7 +460,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
 
         if (!cachedAccount || !cachedAccount.fetchedAt) {
           try {
-            const quota = await adapter.fetchAccount(payload)
+            const quota = await adapter.fetchAccount(payload, undefined, reportUsageError)
             if (!stillActive()) return
             if (quota?.login) cachedAccount = sanitizeAccount(quota)
           } catch (error) {
@@ -566,7 +579,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
 
       let quotaAccount = null
       try {
-        quotaAccount = await adapter.fetchAccount(grant, controller.signal)
+        quotaAccount = await adapter.fetchAccount(grant, controller.signal, reportUsageError)
       } catch (error) {
         ctx.logger?.warn?.(`dsh-ai-subscription[${providerId}]: 登录后订阅信息查询失败`, sanitizeMessage(error))
       }
@@ -821,7 +834,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
     const refresh = record.payload.refresh
     const stillActive = () => !disposed && switchEpoch === myEpoch && state.record?.payload?.refresh === refresh
     try {
-      const quota = await adapter.fetchAccount(record.payload)
+      const quota = await adapter.fetchAccount(record.payload, undefined, reportUsageError)
       if (!stillActive()) return { refreshed }
       if (quota?.login) cachedAccount = sanitizeAccount(quota)
     } catch (error) {
@@ -847,7 +860,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
     const refresh = record.payload.refresh
     const stillActive = () => !disposed && state.record?.payload?.refresh === refresh
     try {
-      const result = await adapter.verify(record.payload)
+      const result = await adapter.verify(record.payload, undefined, reportUsageError)
       if (result.catalog) {
         const catalog = await resolveCatalog(result.catalog)
         cachedModels = { ids: catalog.ids, fetchedAt: Date.now(), error: null }
@@ -1033,6 +1046,49 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
     return { login: loginName, enabled }
   }
 
+  /**
+   * 额度快照按 TTL 自动刷新：/status 轮询只重发缓存，若快照路径不主动刷新，
+   * 额度会停在首次登录/手动刷新的值。带 epoch + refresh 去重与失败退避，
+   * 避免并发轮询把 usage 端点打爆；刷新结果更新 cachedAccount 并落盘，
+   * 下一次 10s 轮询即可联动到面板。
+   */
+  const refreshQuotaIfStale = () => {
+    if (disposed || getPrefs().disabled === true) return
+    const record = state.record
+    if (!isUsableOAuthGrant(record)) return
+    const refresh = record.payload.refresh
+    const fetchedAt = cachedAccount?.fetchedAt
+    if (Number.isFinite(fetchedAt) && Date.now() - fetchedAt < effectiveQuotaTtlMs) return
+    if (Date.now() < quotaRetryAfter) return
+    const myEpoch = switchEpoch
+    const key = `${myEpoch}:${refresh}`
+    if (quotaRefreshInFlight && quotaRefreshKey === key) return
+    const stillActive = () => !disposed && switchEpoch === myEpoch && state.record?.payload?.refresh === refresh
+
+    const run = (async () => {
+      try {
+        const quota = await adapter.fetchAccount(record.payload, undefined, reportUsageError)
+        if (!stillActive()) return
+        if (quota?.login) {
+          cachedAccount = sanitizeAccount(quota)
+          persistActiveView()
+          await syncActiveArchive({ grant: record.payload, account: cachedAccount, catalogIds: cachedModels?.ids })
+        }
+      } catch (error) {
+        quotaRetryAfter = Date.now() + QUOTA_RETRY_MS
+        diagnostics.warn(providerId, '额度自动刷新失败', { reason: sanitizeMessage(error) })
+        diagnostics.persist()
+      } finally {
+        if (quotaRefreshInFlight === run) {
+          quotaRefreshInFlight = null
+          quotaRefreshKey = null
+        }
+      }
+    })()
+    quotaRefreshInFlight = run
+    quotaRefreshKey = key
+  }
+
   const buildSnapshot = async () => {
     await mutationChain.catch(() => {})
     const startEpoch = switchEpoch
@@ -1062,6 +1118,9 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
     } catch (error) {
       accountsError = sanitizeMessage(error)
     }
+
+    // 快照路径触发过期额度刷新（不阻塞本次返回，下一次轮询即联动）。
+    refreshQuotaIfStale()
 
     const views = {}
     if (!accountsError) {

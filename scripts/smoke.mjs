@@ -6,8 +6,8 @@ import path from 'node:path'
 import { loadAllPreferences, saveProviderPreferences, getProviderPreferences, selectEnabledModelIds } from '../core/prefs.js'
 import { loadAllCache, persistAllCache, sanitizeAccountView } from '../core/cache.js'
 import { archiveRecordKey, activeMirrorKey, piAiRecordKey } from '../core/vault.js'
-import { baseUrlFromToken, normalizeDomain } from '../providers/github-copilot.js'
-import { extractCodexIdentity, formatCodexModelName, openaiCodexAdapter, parseCodexModelsResponse } from '../providers/openai-codex.js'
+import { baseUrlFromToken, normalizeDomain, toMeter } from '../providers/github-copilot.js'
+import { buildCodexModelsUrl, CODEX_CLIENT_VERSION, extractCodexIdentity, formatCodexModelName, openaiCodexAdapter, parseCodexModelsResponse, parseCodexUsage } from '../providers/openai-codex.js'
 import { normalizeEffortList, pickSupportedEffort, reasoningEffortsFromFact } from '../core/reasoning.js'
 import { CATALOG_STRATEGIES, createInstalledCatalogFetcher, intersectCatalog, mergeInstalledCatalog, resolveCatalogByStrategy } from '../core/catalog.js'
 import { getPiProvider, PI_BUILTIN_PROVIDERS, readyPiProviders } from '../core/pi-providers.js'
@@ -74,6 +74,47 @@ check('account cache sanitizes meters and partitions by providerId + login', () 
 check('copilot domain & proxy-ep helpers', () => {
   assert.equal(normalizeDomain('https://company.ghe.com/path'), 'company.ghe.com')
   assert.equal(baseUrlFromToken('tid=1;proxy-ep=proxy.enterprise.githubcopilot.com'), 'https://api.enterprise.githubcopilot.com')
+})
+
+check('copilot toMeter treats -1/-1 as unlimited and negative remaining as overage', () => {
+  const unlimited = toMeter('chat', 'Chat', { entitlement: -1, remaining: -1, unlimited: false, has_quota: true }, null)
+  assert.equal(unlimited.unlimited, true)
+  assert.equal(unlimited.kind, 'unlimited')
+  assert.equal(unlimited.percentRemaining, null)
+
+  const overage = toMeter('premium', 'Premium', {
+    entitlement: 1500, remaining: -3821, overage_permitted: true, has_quota: true, token_based_billing: false,
+  }, null)
+  assert.equal(overage.overage, true)
+  assert.equal(overage.overagePermitted, true)
+  assert.equal(overage.percentRemaining, 0)
+  assert.equal(overage.kind, 'requests')
+})
+
+check('codex parseCodexUsage derives window labels, reset fields, additional limits and credits', () => {
+  const now = Date.UTC(2026, 11, 20, 10, 0, 0)
+  const usage = parseCodexUsage({
+    plan_type: 'pro',
+    rate_limit: {
+      primary_window: { used_percent: 9, limit_window_seconds: 18000, reset_after_seconds: 7252 },
+      secondary_window: { used_percent: 3, limit_window_seconds: 604800, reset_at: Math.floor(now / 1000) + 100 },
+    },
+    additional_rate_limits: [
+      { limit_name: 'GPT-5.3-Codex-Spark', metered_feature: 'codex_bengalfox', rate_limit: { primary_window: { used_percent: 16, limit_window_seconds: 18000 } } },
+    ],
+    credits: { balance: '0', unlimited: false },
+  }, now)
+  assert.equal(usage.planType, 'pro')
+  // 2 主窗口 + 1 附加主窗口（附加无 secondary）+ 1 credits = 4
+  assert.equal(usage.meters.length, 4)
+  assert.equal(usage.meters[0].label, '5 小时滚动额度')
+  assert.equal(usage.meters[0].remaining, 91)
+  assert.equal(usage.meters[0].resetAt, new Date(now + 7252 * 1000).toISOString())
+  assert.equal(usage.meters[1].label, '7 天周限额')
+  assert.equal(usage.meters[1].resetAt, new Date(now + 100 * 1000).toISOString())
+  assert.equal(usage.meters[0].id, 'window_5h')
+  assert.ok(usage.meters.find(m => m.id === 'additional_0_p' && m.label.includes('GPT-5.3-Codex-Spark')))
+  assert.ok(usage.meters.find(m => m.id === 'credits' && m.kind === 'credits' && m.remaining === 0))
 })
 
 check('codex JWT identity extraction parses accountId, login, and plan', () => {
@@ -251,6 +292,13 @@ check('codex adapter declares account-scoped catalog source', () => {
   assert.equal(openaiCodexAdapter.catalogSource, 'account')
 })
 
+check('codex models URL carries a built-in client_version, no local dependency', () => {
+  const url = buildCodexModelsUrl()
+  assert.equal(url, `https://chatgpt.com/backend-api/codex/models?client_version=${encodeURIComponent(CODEX_CLIENT_VERSION)}`)
+  assert.ok(url.includes('client_version='))
+  assert.equal(buildCodexModelsUrl('9.9.9').includes('client_version=9.9.9'), true)
+})
+
 check('codex model name fallback formats slugs readably', () => {
   assert.equal(formatCodexModelName('gpt-6.1-terra'), 'GPT-6.1 Terra')
   assert.equal(formatCodexModelName('gpt-5.6-sol'), 'GPT-5.6 Sol')
@@ -341,7 +389,7 @@ await checkAsync('unknown catalog strategy falls back to runtime, never to accou
   assert.deepEqual(catalog.ids, ['a', 'b'])
 })
 
-await checkAsync('account strategy reports dropped models and falls back on endpoint failure', async () => {
+await checkAsync('account strategy reports dropped models and fails closed on endpoint failure', async () => {
   const base = { ids: ['a', 'b'], facts: { a: {}, b: {} } }
   const installed = { ids: ['a'], facts: { a: {} } }
   const shared = resolveCatalogByStrategy('account', base, installed)
@@ -350,8 +398,11 @@ await checkAsync('account strategy reports dropped models and falls back on endp
   assert.deepEqual(shared.outcome.detail.dropped, ['b'])
 
   const failed = resolveCatalogByStrategy('account', { ids: [], facts: {}, error: 'HTTP 401' }, installed)
-  assert.deepEqual(failed.catalog.ids, ['a'])
+  // Must NOT union pi-ai built-in models — that is what exposed terra etc.
+  assert.deepEqual(failed.catalog.ids, [])
+  assert.deepEqual(failed.catalog.facts, {})
   assert.equal(failed.outcome.level, 'warn')
+  assert.match(failed.outcome.message, /未暴露任何模型/)
 })
 
 check('pi builtin provider registry is complete and every entry declares a valid strategy', () => {

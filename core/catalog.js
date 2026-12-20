@@ -210,12 +210,17 @@ export const CATALOG_STRATEGIES = Object.freeze({
           outcome: { level: 'warn', message: '账号模型目录与 pi-ai 目录无交集，直接使用账号目录', detail: { accountIds } },
         }
       }
-      // Endpoint unavailable: keep the historical installed-catalog behavior.
+      // Endpoint unavailable: the account catalog is the only authority for
+      // what this subscription can serve. Unioning pi-ai's static catalog here
+      // exposes models the ChatGPT backend rejects outright (400 on first use),
+      // so fail closed with an empty catalog instead of pretending they exist.
       return {
-        catalog: mergeInstalledCatalog(base, installed),
-        outcome: base?.error
-          ? { level: 'warn', message: '账号模型目录不可用，回退到 pi-ai 内置目录', detail: { reason: base.error } }
-          : null,
+        catalog: { ids: [], facts: {} },
+        outcome: {
+          level: 'warn',
+          message: '账号模型目录不可用，未暴露任何模型',
+          detail: { reason: base?.error ?? '账号目录为空' },
+        },
       }
     },
   },

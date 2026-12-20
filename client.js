@@ -90,6 +90,8 @@ window.__ModuleLoader__.load({
           quotaUnlimited: '无限制',
           quotaTokenTip: '按 Token 计费',
           quotaNoQuotaHint: '受限/无额度',
+          quotaCreditsBalance: n => `余额 ${Number(n).toLocaleString()}`,
+          quotaOverage: n => `已超额 ${Number(n).toLocaleString()}`,
           connectionTitle: '连接信息',
           modelsTitle: '模型配置',
           modelsEmpty: '模型目录尚未载入，请稍候或点击「校验连通性」。',
@@ -231,6 +233,8 @@ window.__ModuleLoader__.load({
           quotaUnlimited: 'Unlimited',
           quotaTokenTip: 'Token-based billing',
           quotaNoQuotaHint: 'Limited / no quota',
+          quotaCreditsBalance: n => `Balance ${Number(n).toLocaleString()}`,
+          quotaOverage: n => `${Number(n).toLocaleString()} overage`,
           connectionTitle: 'Connection',
           modelsTitle: 'Models',
           modelsEmpty: 'Catalog not loaded yet; click Verify to fetch.',
@@ -566,6 +570,8 @@ window.__ModuleLoader__.load({
       if (!meter) return '—'
       if (meter.unlimited) return L.quotaUnlimited
       if (meter.kind === 'percent') return `${meter.remaining}%`
+      if (meter.overage && Number(meter.remaining) < 0) return L.quotaOverage(Math.abs(meter.remaining))
+      if (meter.kind === 'credits' && !(meter.entitlement > 0)) return L.quotaCreditsBalance(meter.remaining)
       if (meter.entitlement > 0 && meter.hasQuota !== false) {
         return `${Number(meter.remaining).toLocaleString()} / ${Number(meter.entitlement).toLocaleString()}`
       }

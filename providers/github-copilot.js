@@ -200,12 +200,14 @@ function parseResetDate(raw) {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null
 }
 
-function toMeter(id, label, raw, resetAt) {
+export function toMeter(id, label, raw, resetAt) {
   if (!raw || typeof raw !== 'object') return null
   const num = key => (typeof raw[key] === 'number' && Number.isFinite(raw[key]) ? raw[key] : 0)
-  const unlimited = raw.unlimited === true
   const entitlement = num('entitlement')
   const remaining = num('remaining')
+  // GitHub 的 quota_snapshots 用 -1/-1 表示「无额度上限」而非真实计数。
+  const unlimited = raw.unlimited === true || (entitlement === -1 && remaining === -1)
+  const overage = remaining < 0
   const hasQuota = raw.has_quota !== false
   const tokenBasedBilling = raw.token_based_billing === true
   const pct = !unlimited && entitlement > 0 && hasQuota
@@ -216,6 +218,8 @@ function toMeter(id, label, raw, resetAt) {
     label,
     kind: unlimited ? 'unlimited' : (tokenBasedBilling ? 'credits' : 'requests'),
     unlimited,
+    overage,
+    overagePermitted: raw.overage_permitted === true,
     entitlement,
     remaining,
     percentRemaining: pct,

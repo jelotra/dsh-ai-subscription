@@ -699,10 +699,15 @@ window.__ModuleLoader__.load({
       return [{ priority: claim(new Set(entries.map(e => e?.options?.priority ?? 0))) }]
     }
 
-    function PanelIcon() {
-      return h('svg', { viewBox: '0 0 24 24', width: 18, height: 18, fill: 'none', stroke: 'currentColor', strokeWidth: 1.8 },
-        h('circle', { cx: 12, cy: 12, r: 9 }),
-        h('path', { d: 'M8 12h8M12 8v8' }))
+    function PanelIcon({ size = 18, active } = {}) {
+      // 与 icon.svg 一致：三个订阅节点汇入中心枢纽（AI 订阅中心）。
+      return h('svg', { viewBox: '0 0 36 36', width: size, height: size, fill: 'none', style: { opacity: active ? 1 : 0.85 }, 'aria-hidden': true },
+        h('path', { d: 'M18 12.4V9.2M13.5 20.6L10.3 23M22.5 20.6L25.7 23', stroke: '#6b7c93', strokeWidth: 1.7, strokeLinecap: 'round' }),
+        h('circle', { cx: 18, cy: 18, r: 5.3, stroke: '#4c9aff', strokeWidth: 2.8 }),
+        h('circle', { cx: 18, cy: 18, r: 1.9, fill: '#4c9aff' }),
+        h('circle', { cx: 18, cy: 6.2, r: 2.9, fill: '#2ea043' }),
+        h('circle', { cx: 8.2, cy: 25, r: 2.9, fill: '#2ea043' }),
+        h('circle', { cx: 27.8, cy: 25, r: 2.9, fill: '#2ea043' }))
     }
 
     /** Provider 品牌图标；未知 provider 返回 null，调用方自行决定兜底。 */
@@ -1564,13 +1569,19 @@ window.__ModuleLoader__.load({
     function apply(ctx) {
       ensureStyles()
       try { ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID }, PiAiPanel)) } catch {}
+      // 侧栏图标由 sidebar.panel.icon 工厂渲染；只注册 panellist 会被宿主默认图标兜底。
+      try {
+        ctx.slots.inject('sidebar.panel.icon', () => ctx.slots.register({
+          name: 'sidebar.panel.icon', id: PANEL_ID,
+        }, props => PanelIcon(props)))
+      } catch {}
       try {
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist',
           id: PANEL_ID,
           order: 15,
           label: () => L.navLabel,
-        }, PanelIcon))
+        }, props => PanelIcon(props)))
       } catch {}
       try {
         ctx.slots.inject(MODEL_LABEL_SLOT, () => {

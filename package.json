@@ -1,9 +1,9 @@
 {
-  "name": "dsh-pi-ai-connector",
-  "version": "1.0.0",
+  "name": "dsh-ai-subscription",
+  "version": "0.0.1-rc.1",
   "private": true,
-  "description": "Unified OAuth subscription connector for DeepSeek Harness pi-ai providers (GitHub Copilot, OpenAI Codex, ...).",
-  "author": "local",
+  "description": "AI Subscription Hub — unified OAuth subscription connector for DeepSeek Harness pi-ai (GitHub Copilot, OpenAI Codex, ...).",
+  "author": "AI Subscription Hub contributors",
   "license": "MIT",
   "type": "module",
   "main": "./index.js",
@@ -12,21 +12,24 @@
     "./client": "./client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
+    "README.md",
     "index.js",
     "client.js",
     "core",
     "providers",
     "cordis.patch.yml",
+    "locale/*.json",
     "icon.svg"
   ],
   "engines": {
     "node": ">=22.19.0"
   },
   "scripts": {
-    "test": "node scripts/smoke.mjs && node scripts/route-test.mjs"
+    "test": "node scripts/smoke.mjs && node scripts/route-test.mjs && node scripts/render-test.mjs"
   },
   "dsh": {
     "bundle": {

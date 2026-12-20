@@ -16,19 +16,18 @@ const DEVICE_VERIFICATION_URI = `${AUTH_BASE_URL}/codex/device`
 const DEVICE_REDIRECT_URI = `${AUTH_BASE_URL}/deviceauth/callback`
 const USAGE_ENDPOINT = 'https://chatgpt.com/backend-api/wham/usage'
 const CODEX_ENDPOINT = 'https://chatgpt.com/backend-api/codex'
+const MODELS_ENDPOINT = 'https://chatgpt.com/backend-api/codex/models'
 const JWT_AUTH_CLAIM = 'https://api.openai.com/auth'
 const JWT_PROFILE_CLAIM = 'https://api.openai.com/profile'
 const DEVICE_CODE_TIMEOUT_MS = 15 * 60_000
 const REQUEST_TIMEOUT_MS = 15_000
+const CATALOG_TTL_MS = 5 * 60_000
+const CATALOG_CACHE_LIMIT = 32
 
-const CODEX_CATALOG = [
-  { id: 'gpt-5.3-codex', name: 'GPT-5.3 Codex', contextWindow: 400_000, maxOutputTokens: 128_000, efforts: ['low', 'medium', 'high', 'xhigh'], isDefault: true },
-  { id: 'gpt-5.2-codex', name: 'GPT-5.2 Codex', contextWindow: 400_000, maxOutputTokens: 128_000, efforts: ['low', 'medium', 'high', 'xhigh'] },
-  { id: 'gpt-5.1-codex-max', name: 'GPT-5.1 Codex Max', contextWindow: 400_000, maxOutputTokens: 128_000, efforts: ['low', 'medium', 'high', 'xhigh'] },
-  { id: 'gpt-5.1-codex', name: 'GPT-5.1 Codex', contextWindow: 400_000, maxOutputTokens: 128_000, efforts: ['low', 'medium', 'high'] },
-  { id: 'gpt-5.1-codex-mini', name: 'GPT-5.1 Codex Mini', contextWindow: 400_000, maxOutputTokens: 128_000, efforts: ['low', 'medium', 'high'] },
-  { id: 'gpt-5.2', name: 'GPT-5.2', contextWindow: 400_000, maxOutputTokens: 128_000, efforts: ['low', 'medium', 'high', 'xhigh'] },
-]
+// Account-scoped Codex model discovery is shared by every refresh path. A
+// short TTL mirrors Codex CLI's own 300s catalog cache; an account switch keys
+// a fresh entry so the picker never reuses another subscription's list.
+const catalogCache = new Map()
 
 function requestSignal(signal, timeoutMs = REQUEST_TIMEOUT_MS) {
   return signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs)
@@ -72,30 +71,6 @@ function formatPlan(plan) {
   return names[key] ?? `ChatGPT ${plan.trim()}`
 }
 
-function buildCodexCatalog() {
-  const ids = CODEX_CATALOG.map(m => m.id)
-  const facts = {}
-  for (const m of CODEX_CATALOG) {
-    facts[m.id] = {
-      name: m.name,
-      vendor: 'OpenAI',
-      category: 'codex',
-      priceCategory: null,
-      priceCategorySource: null,
-      isDefault: m.isDefault === true,
-      contextWindow: m.contextWindow,
-      maxPromptTokens: null,
-      maxOutputTokens: m.maxOutputTokens,
-      toolCalls: true,
-      vision: true,
-      reasoningEfforts: m.efforts,
-      billing: null,
-      promo: null,
-    }
-  }
-  return { ids, facts }
-}
-
 function windowMeter(id, label, win) {
   if (!win || typeof win !== 'object') return null
   const used = Number(win.used_percent)
@@ -118,12 +93,75 @@ function windowMeter(id, label, win) {
   }
 }
 
+/** Human-readable fallback for a backend row without display_name. */
+export function formatCodexModelName(slug) {
+  if (typeof slug !== 'string' || slug.length === 0) return slug
+  const versioned = /^([a-z]+)-(\d+(?:\.\d+)?)(?:-(.*))?$/i.exec(slug)
+  if (versioned) {
+    const suffix = versioned[3]
+      ? ` ${versioned[3].split('-').map(part => part ? part.charAt(0).toUpperCase() + part.slice(1) : part).join(' ')}`
+      : ''
+    return `${versioned[1].toUpperCase()}-${versioned[2]}${suffix}`
+  }
+  return slug.split('-').map((part, index) => {
+    if (!part) return part
+    return index === 0 ? part.toUpperCase() : part.charAt(0).toUpperCase() + part.slice(1)
+  }).join(' ')
+}
+
+/**
+ * Translate `GET /backend-api/codex/models` into the connector's catalog shape.
+ * Only `visibility: "list"` rows are pickable; hidden backend-only rows are
+ * intentionally dropped (they are not offered to a ChatGPT account).
+ */
+export function parseCodexModelsResponse(text) {
+  let body
+  try { body = JSON.parse(text) } catch { return { ids: [], facts: {}, error: '模型目录响应不是合法 JSON' } }
+  const rows = Array.isArray(body?.models) ? body.models : (Array.isArray(body) ? body : [])
+  const ids = []
+  const facts = {}
+  for (const row of rows) {
+    const id = typeof row?.slug === 'string' ? row.slug.trim() : ''
+    if (!id || ids.includes(id)) continue
+    if (row.visibility && row.visibility !== 'list') continue
+    ids.push(id)
+    const contextWindow = Number.isFinite(row.context_window) && row.context_window > 0
+      ? Math.round(row.context_window)
+      : null
+    const inputModalities = Array.isArray(row.input_modalities)
+      ? row.input_modalities.filter(modality => modality === 'text' || modality === 'image')
+      : null
+    facts[id] = {
+      name: typeof row.display_name === 'string' && row.display_name.trim()
+        ? row.display_name.trim()
+        : formatCodexModelName(id),
+      contextWindow,
+      maxOutputTokens: null,
+      inputModalities: inputModalities && inputModalities.length > 0 ? inputModalities : null,
+      fromAccountCatalog: true,
+      isDefault: false,
+    }
+  }
+  if (ids.length > 0) facts[ids[0]].isDefault = true
+  return { ids, facts }
+}
+
+function catalogCacheKey(grant) {
+  if (typeof grant?.refresh === 'string' && grant.refresh) return grant.refresh
+  if (typeof grant?.accountId === 'string' && grant.accountId) return `acct:${grant.accountId}`
+  return null
+}
+
 export const openaiCodexAdapter = {
   id: 'openai-codex',
   slug: 'openai-codex',
   displayName: 'OpenAI Codex',
   shortName: 'Codex',
   authMethods: ['device-code'],
+  // The Codex backend account catalog is authoritative for what a ChatGPT
+  // subscription can actually serve. core still intersects it with pi-ai's
+  // installed catalog so only models both sides know get a route.
+  catalogSource: 'account',
 
   async startAuth(_body, signal) {
     const { status, text } = await requestText(DEVICE_USER_CODE_URL, {
@@ -283,8 +321,47 @@ export const openaiCodexAdapter = {
     }
   },
 
-  async fetchCatalog() {
-    return buildCodexCatalog()
+  async fetchCatalog(grant, signal) {
+    const access = typeof grant?.access === 'string' ? grant.access : ''
+    if (!access) return { ids: [], facts: {} }
+    const key = catalogCacheKey(grant)
+    const cached = key ? catalogCache.get(key) : null
+    if (cached && Date.now() - cached.at < CATALOG_TTL_MS) return { ...cached.value }
+
+    const headers = {
+      Authorization: `Bearer ${access}`,
+      Accept: 'application/json',
+    }
+    const accountId = grant?.accountId ?? extractCodexIdentity(access).accountId
+    if (accountId) headers['ChatGPT-Account-Id'] = accountId
+
+    let response
+    try {
+      response = await requestText(MODELS_ENDPOINT, { headers, signal: requestSignal(signal) })
+    } catch (error) {
+      if (cached?.value?.ids?.length) return { ...cached.value, stale: true }
+      return { ids: [], facts: {}, error: sanitizeCatalogError(error) }
+    }
+    if (response.status < 200 || response.status >= 300) {
+      if (cached?.value?.ids?.length) return { ...cached.value, stale: true }
+      return { ids: [], facts: {}, error: `模型目录请求失败 (HTTP ${response.status})` }
+    }
+    const catalog = parseCodexModelsResponse(response.text)
+    if (catalog.error) {
+      if (cached?.value?.ids?.length) return { ...cached.value, stale: true }
+      return catalog
+    }
+    if (catalog.ids.length === 0) {
+      if (cached?.value?.ids?.length) return { ...cached.value, stale: true }
+      return { ids: [], facts: {}, error: '账号模型目录为空' }
+    }
+    if (key) {
+      catalogCache.set(key, { at: Date.now(), value: catalog })
+      while (catalogCache.size > CATALOG_CACHE_LIMIT) {
+        catalogCache.delete(catalogCache.keys().next().value)
+      }
+    }
+    return catalog
   },
 
   async verify(grant, signal) {
@@ -294,8 +371,13 @@ export const openaiCodexAdapter = {
       endpoint: account.endpoint ?? CODEX_ENDPOINT,
       tokenExpiresInSec: typeof grant.expires === 'number' ? Math.max(0, Math.round((grant.expires - Date.now()) / 1000)) : null,
       catalog,
-      catalogOk: true,
-      catalogError: null,
+      catalogOk: !catalog.error,
+      catalogError: catalog.error ?? null,
     }
   },
+}
+
+function sanitizeCatalogError(error) {
+  const raw = typeof error === 'string' ? error : (error?.message ?? String(error ?? '未知错误'))
+  return raw.replace(/(Bearer\s+\S+|eyJ[A-Za-z0-9._-]{10,})/gi, '[REDACTED]').slice(0, 200)
 }

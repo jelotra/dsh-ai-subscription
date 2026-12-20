@@ -38,7 +38,13 @@ export function normalizeReasoningEffort(value) {
 }
 
 function normalizeProviderPrefs(raw) {
-  const out = { disabledModels: normalizeDisabledModels(raw?.disabledModels) }
+  const out = {
+    disabledModels: normalizeDisabledModels(raw?.disabledModels),
+    // 账号级停用标记：停用仅是偏好记录，凭据与归档全部保留（与 Provider 级
+    // disabled 的语义分层：Provider 停用撤整个路由，账号停用只关停单个账号）。
+    disabledAccounts: normalizeDisabledModels(raw?.disabledAccounts),
+  }
+  if (raw?.disabled === true) out.disabled = true
   const defaultModelId = normalizeDefaultModelId(raw?.defaultModelId)
   if (defaultModelId) out.defaultModelId = defaultModelId
   const defaultReasoningEffort = normalizeReasoningEffort(raw?.defaultReasoningEffort)
@@ -61,7 +67,7 @@ export function loadAllPreferences(dataDir) {
 }
 
 export function getProviderPreferences(allPrefs, providerId) {
-  return allPrefs?.providers?.[providerId] ?? { disabledModels: [] }
+  return allPrefs?.providers?.[providerId] ?? { disabledModels: [], disabledAccounts: [] }
 }
 
 export function saveProviderPreferences(dataDir, allPrefs, providerId, prefs) {

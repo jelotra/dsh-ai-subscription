@@ -7,7 +7,11 @@ import { loadAllPreferences, saveProviderPreferences, getProviderPreferences, se
 import { loadAllCache, persistAllCache, sanitizeAccountView } from '../core/cache.js'
 import { archiveRecordKey, activeMirrorKey, piAiRecordKey } from '../core/vault.js'
 import { baseUrlFromToken, normalizeDomain } from '../providers/github-copilot.js'
-import { extractCodexIdentity } from '../providers/openai-codex.js'
+import { extractCodexIdentity, formatCodexModelName, openaiCodexAdapter, parseCodexModelsResponse } from '../providers/openai-codex.js'
+import { normalizeEffortList, pickSupportedEffort, reasoningEffortsFromFact } from '../core/reasoning.js'
+import { CATALOG_STRATEGIES, createInstalledCatalogFetcher, intersectCatalog, mergeInstalledCatalog, resolveCatalogByStrategy } from '../core/catalog.js'
+import { getPiProvider, PI_BUILTIN_PROVIDERS, readyPiProviders } from '../core/pi-providers.js'
+import { createDiagnostics, DIAGNOSTICS_FILE } from '../core/diagnostics.js'
 
 let passed = 0
 function check(name, fn) {
@@ -85,5 +89,285 @@ check('codex JWT identity extraction parses accountId, login, and plan', () => {
   assert.equal(id.plan, 'pro')
 })
 
+check('reasoning effort list normalizes and deduplicates valid levels', () => {
+  assert.deepEqual(normalizeEffortList([' LOW ', 'medium', 'bogus', 'low', 42]), ['low', 'medium'])
+  assert.deepEqual(normalizeEffortList(null), [])
+})
+
+check('pickSupportedEffort converges to supported levels instead of forcing an unsupported one', () => {
+  assert.equal(pickSupportedEffort('medium', ['low', 'medium', 'high'], 'high'), 'medium')
+  assert.equal(pickSupportedEffort('medium', ['low', 'high'], 'low'), 'low')
+  assert.equal(pickSupportedEffort('medium', ['high', 'xhigh'], 'xhigh'), 'xhigh')
+  assert.equal(pickSupportedEffort('off', ['low', 'medium'], null), 'low')
+  assert.equal(pickSupportedEffort('medium', [], null), undefined)
+})
+
+check('reasoningEffortsFromFact declares catalog efforts as a wire map', () => {
+  assert.deepEqual(reasoningEffortsFromFact({ reasoningEfforts: ['low', 'medium', 'high', 'xhigh'] }), {
+    low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh',
+  })
+  assert.equal(reasoningEffortsFromFact({ reasoningEfforts: [] }), undefined)
+  assert.equal(reasoningEffortsFromFact(null), undefined)
+})
+
+check('diagnostics ring buffer is bounded, mirrored to logger, and persists atomically', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'piac-diag-'))
+  try {
+    const mirrored = []
+    const d = createDiagnostics({
+      dataDir: dir,
+      limit: 3,
+      logger: { info: m => mirrored.push(m), warn: m => mirrored.push(m), error: m => mirrored.push(m) },
+    })
+    d.info('openai-codex', 'first')
+    d.warn('openai-codex', 'second', { reason: 'x' })
+    d.error('openai-codex', 'third')
+    d.info('openai-codex', 'fourth')
+    const events = d.snapshot()
+    assert.equal(events.length, 3)
+    assert.equal(events[0].message, 'second')
+    assert.deepEqual(events[0].detail, { reason: 'x' })
+    assert.equal(mirrored.length, 4)
+    assert.equal(d.persist(), true)
+    const stored = JSON.parse(fs.readFileSync(path.join(dir, DIAGNOSTICS_FILE), 'utf8'))
+    assert.equal(stored.events.length, 3)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+let asyncPassed = 0
+async function checkAsync(name, fn) {
+  try {
+    await fn()
+    console.log(`ok  - ${name}`)
+    asyncPassed++
+  } catch (error) {
+    console.error(`FAIL - ${name}`)
+    console.error(error)
+    process.exitCode = 1
+  }
+}
+
+await checkAsync('catalog fetcher records diagnostics when the llm service is unavailable', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'piac-diag-fetch-'))
+  try {
+    const d = createDiagnostics({ dataDir: dir })
+    const result = await createInstalledCatalogFetcher({ get: () => undefined }, d)('openai-codex')
+    assert.equal(result, null)
+    const events = d.snapshot()
+    assert.ok(events.some(e => e.level === 'warn' && e.message.includes('llm 服务不可用')))
+    assert.equal(fs.existsSync(path.join(dir, DIAGNOSTICS_FILE)), true)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await checkAsync('installed catalog fetcher reads DSH llm discovery and degrades gracefully', async () => {
+  const calls = []
+  const ctx = {
+    get(name) {
+      if (name !== 'llm') return undefined
+      return {
+        listConfigurableProviders: () => [
+          { provider: 'openai-codex', settingsNs: 'llm-pi-ai' },
+          { provider: 'github-copilot', settingsNs: 'llm-pi-ai' },
+        ],
+        discoverModels: async (ns, request, signal) => {
+          calls.push({ ns, request, signal })
+          return [
+            { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', contextWindow: 272000, maxTokens: 128000, inputModalities: ['text', 'image'] },
+            { id: 'gpt-bad', name: '' },
+          ]
+        },
+      }
+    },
+  }
+  const fetcher = createInstalledCatalogFetcher(ctx)
+  const result = await fetcher('openai-codex', 'SIGNAL')
+  assert.deepEqual(result.ids, ['gpt-6.2-sol'])
+  assert.equal(result.facts['gpt-6.2-sol'].name, 'GPT-6.2 Sol')
+  assert.equal(result.facts['gpt-6.2-sol'].contextWindow, 272000)
+  assert.equal(result.facts['gpt-6.2-sol'].fromInstalledCatalog, true)
+  assert.equal(calls[0].ns, 'llm-pi-ai')
+  assert.equal(calls[0].request.provider, 'openai-codex')
+  assert.equal(calls[0].signal, 'SIGNAL')
+  assert.equal(await createInstalledCatalogFetcher({ get: () => undefined })('openai-codex'), null)
+})
+
+await checkAsync('fetcher skips the connector own row namespace and finds llm-pi-ai discovery', async () => {
+  const tried = []
+  const ctx = {
+    fiber: { entry: { options: { id: 'pi-ai-connector' } } },
+    get(name) {
+      if (name !== 'llm') return undefined
+      return {
+        listConfigurableProviders: () => [
+          { provider: 'openai-codex', settingsNs: 'pi-ai-connector' },
+          { provider: 'openai', settingsNs: 'llm-pi-ai' },
+        ],
+        discoverModels: async (ns, request) => {
+          tried.push(ns)
+          if (ns === 'pi-ai-connector') throw new Error('no model discovery is registered for "pi-ai-connector"')
+          return [{ id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra', contextWindow: 272000, maxTokens: 128000 }]
+        },
+      }
+    },
+  }
+  const result = await createInstalledCatalogFetcher(ctx)('openai-codex')
+  assert.deepEqual(result.ids, ['gpt-6.3-astra'])
+  assert.ok(tried.includes('llm-pi-ai'))
+  assert.ok(!tried.includes('pi-ai-connector'))
+})
+
+await checkAsync('mergeInstalledCatalog unions ids and leaves installed reasoning to pi-ai', async () => {
+  const base = {
+    ids: ['legacy-model'],
+    facts: { 'legacy-model': { name: 'Legacy', reasoningEfforts: ['low', 'high'], isDefault: true } },
+  }
+  const installed = {
+    ids: ['gpt-6.2-sol'],
+    facts: { 'gpt-6.2-sol': { name: 'GPT-6.2 Sol', contextWindow: 272000, maxOutputTokens: 128000, fromInstalledCatalog: true } },
+  }
+  const merged = mergeInstalledCatalog(base, installed)
+  assert.deepEqual(merged.ids, ['legacy-model', 'gpt-6.2-sol'])
+  assert.deepEqual(merged.facts['legacy-model'].reasoningEfforts, ['low', 'high'])
+  assert.equal(merged.facts['legacy-model'].isDefault, false)
+  assert.equal(merged.facts['gpt-6.2-sol'].isDefault, true)
+  assert.equal(merged.facts['gpt-6.2-sol'].contextWindow, 272000)
+  // Installed models exist in pi-ai's catalog, so declaring efforts here would
+  // override authoritative thinkingLevelMap.
+  assert.equal(merged.facts['gpt-6.2-sol'].reasoningEfforts, null)
+  assert.equal(reasoningEffortsFromFact(merged.facts['gpt-6.2-sol']), undefined)
+})
+
+await checkAsync('codex adapter has no hardcoded model catalog', async () => {
+  const catalog = await openaiCodexAdapter.fetchCatalog()
+  assert.deepEqual(catalog.ids, [])
+  assert.deepEqual(catalog.facts, {})
+})
+
+check('codex adapter declares account-scoped catalog source', () => {
+  assert.equal(openaiCodexAdapter.catalogSource, 'account')
+})
+
+check('codex model name fallback formats slugs readably', () => {
+  assert.equal(formatCodexModelName('gpt-6.1-terra'), 'GPT-6.1 Terra')
+  assert.equal(formatCodexModelName('gpt-5.6-sol'), 'GPT-5.6 Sol')
+})
+
+await checkAsync('codex account catalog keeps list-visible models and their context windows', async () => {
+  const response = JSON.stringify({
+    models: [
+      { slug: 'gpt-6-luna', display_name: 'GPT-6 Luna', visibility: 'list', context_window: 272000, input_modalities: ['text', 'image'] },
+      { slug: 'gpt-6.1-sol', display_name: 'GPT-6.1 Sol', visibility: 'list', context_window: 500000, input_modalities: ['text'] },
+      { slug: 'gpt-5.5', display_name: 'GPT-5.5', visibility: 'hide', context_window: 272000 },
+      { slug: 'gpt-5.6-terra', display_name: 'GPT-5.6 Terra', visibility: 'none', context_window: 272000 },
+    ],
+  })
+  const catalog = parseCodexModelsResponse(response)
+  assert.deepEqual(catalog.ids, ['gpt-6-luna', 'gpt-6.1-sol'])
+  assert.equal(catalog.facts['gpt-6-luna'].name, 'GPT-6 Luna')
+  assert.equal(catalog.facts['gpt-6-luna'].contextWindow, 272000)
+  assert.deepEqual(catalog.facts['gpt-6-luna'].inputModalities, ['text', 'image'])
+  assert.equal(catalog.facts['gpt-6.1-sol'].contextWindow, 500000)
+  assert.equal(catalog.facts['gpt-6-luna'].isDefault, true)
+  assert.equal(catalog.facts['gpt-6.1-sol'].isDefault, false)
+})
+
+await checkAsync('codex account catalog rejects malformed responses', async () => {
+  assert.ok(parseCodexModelsResponse('not json').error)
+  assert.deepEqual(parseCodexModelsResponse('{"models":[]}').ids, [])
+})
+
+await checkAsync('intersectCatalog drops models the account cannot serve and keeps pi-ai capacities', async () => {
+  const account = {
+    ids: ['gpt-6-luna', 'gpt-6.1-terra'],
+    facts: {
+      'gpt-6-luna': { name: 'GPT-6 Luna', contextWindow: 272000, fromAccountCatalog: true, isDefault: true },
+      'gpt-6.1-terra': { name: 'GPT-6.1 Terra', contextWindow: 500000, fromAccountCatalog: true },
+    },
+  }
+  const installed = {
+    ids: ['gpt-6-luna', 'gpt-5.6-sol'],
+    facts: {
+      'gpt-6-luna': { name: 'GPT-6 Luna (pi)', contextWindow: 272000, maxOutputTokens: 128000, reasoningEfforts: ['low'], fromInstalledCatalog: true },
+      'gpt-5.6-sol': { name: 'GPT-5.6 Sol', contextWindow: 272000, fromInstalledCatalog: true },
+    },
+  }
+  const shared = intersectCatalog(account, installed)
+  assert.deepEqual(shared.ids, ['gpt-6-luna'])
+  assert.equal(shared.facts['gpt-6-luna'].name, 'GPT-6 Luna')
+  assert.equal(shared.facts['gpt-6-luna'].contextWindow, 272000)
+  assert.equal(shared.facts['gpt-6-luna'].maxOutputTokens, 128000)
+  assert.equal(shared.facts['gpt-6-luna'].reasoningEfforts, null)
+  assert.equal(shared.facts['gpt-6-luna'].fromAccountCatalog, true)
+  assert.equal(shared.facts['gpt-6-luna'].fromInstalledCatalog, true)
+})
+
+await checkAsync('each provider catalog strategy resolves independently', async () => {
+  const base = {
+    ids: ['account-only', 'shared-model'],
+    facts: {
+      'account-only': { name: 'Account Only', contextWindow: 100000 },
+      'shared-model': { name: 'Shared (account)', contextWindow: 100000 },
+    },
+  }
+  const installed = {
+    ids: ['shared-model', 'pi-only'],
+    facts: {
+      'shared-model': { name: 'Shared (pi)', contextWindow: 200000, maxOutputTokens: 32000 },
+      'pi-only': { name: 'Pi Only', contextWindow: 200000 },
+    },
+  }
+  const remote = resolveCatalogByStrategy('remote', base, installed).catalog
+  const staticCatalog = resolveCatalogByStrategy('static', base, installed).catalog
+  const runtime = resolveCatalogByStrategy('runtime', base, installed).catalog
+  const account = resolveCatalogByStrategy('account', base, installed).catalog
+  assert.deepEqual(remote.ids, ['account-only', 'shared-model'])
+  assert.deepEqual(staticCatalog.ids, ['account-only', 'shared-model'])
+  assert.deepEqual(runtime.ids, ['account-only', 'shared-model', 'pi-only'])
+  assert.deepEqual(account.ids, ['shared-model'])
+  assert.equal(account.facts['shared-model'].name, 'Shared (account)')
+  assert.equal(account.facts['shared-model'].contextWindow, 100000)
+  assert.equal(account.facts['shared-model'].maxOutputTokens, 32000)
+  assert.equal(Object.keys(CATALOG_STRATEGIES).length, 4)
+})
+
+await checkAsync('unknown catalog strategy falls back to runtime, never to account intersection', async () => {
+  const base = { ids: ['a'], facts: { a: { name: 'A' } } }
+  const installed = { ids: ['b'], facts: { b: { name: 'B' } } }
+  const catalog = resolveCatalogByStrategy('brand-new-provider', base, installed).catalog
+  assert.deepEqual(catalog.ids, ['a', 'b'])
+})
+
+await checkAsync('account strategy reports dropped models and falls back on endpoint failure', async () => {
+  const base = { ids: ['a', 'b'], facts: { a: {}, b: {} } }
+  const installed = { ids: ['a'], facts: { a: {} } }
+  const shared = resolveCatalogByStrategy('account', base, installed)
+  assert.deepEqual(shared.catalog.ids, ['a'])
+  assert.equal(shared.outcome.level, 'info')
+  assert.deepEqual(shared.outcome.detail.dropped, ['b'])
+
+  const failed = resolveCatalogByStrategy('account', { ids: [], facts: {}, error: 'HTTP 401' }, installed)
+  assert.deepEqual(failed.catalog.ids, ['a'])
+  assert.equal(failed.outcome.level, 'warn')
+})
+
+check('pi builtin provider registry is complete and every entry declares a valid strategy', () => {
+  const ids = PI_BUILTIN_PROVIDERS.map(entry => entry.id)
+  assert.equal(ids.length, new Set(ids).size)
+  assert.equal(ids.length, 44, 'matches pi builtinProviders() plus google-ai-ultra')
+  const strategies = new Set(Object.keys(CATALOG_STRATEGIES))
+  for (const entry of PI_BUILTIN_PROVIDERS) {
+    assert.ok(strategies.has(entry.catalogSource), `${entry.id} has unknown catalogSource`)
+  }
+  assert.deepEqual(readyPiProviders().map(entry => entry.id), ['github-copilot', 'openai-codex'])
+  assert.equal(getPiProvider('github-copilot').catalogSource, 'remote')
+  assert.equal(getPiProvider('openai-codex').catalogSource, 'account')
+  assert.equal(getPiProvider('not-a-provider'), null)
+})
+
+passed += asyncPassed
 console.log(`\nsmoke: ${passed} checks passed${process.exitCode ? ' (with failures)' : ''}`)
 process.exit(process.exitCode ?? 0)

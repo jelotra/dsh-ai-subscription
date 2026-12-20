@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "AI订阅中心",
+    "description": "统一管理 GitHub Copilot、OpenAI Codex 等 OAuth 订阅账号并接入 pi-ai：多账号隔离归档、原生模型路由、额度监控与模型偏好配置。当前为初始预览版，API Key 提供商不在范围内。"
+  }
+}

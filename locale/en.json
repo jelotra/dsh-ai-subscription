@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "AI Subscription Hub",
+    "description": "Unifies GitHub Copilot, OpenAI Codex and other OAuth subscriptions into pi-ai: isolated account archives, native model routing, quota monitoring, and model preferences. Initial preview; API-key providers are out of scope."
+  }
+}

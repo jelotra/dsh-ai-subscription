@@ -2,8 +2,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-export const PACKAGE_NAME = 'dsh-pi-ai-connector'
-export const DATA_DIR_NAME = '.dsh-pi-ai-connector'
+export const PACKAGE_NAME = 'dsh-ai-subscription'
+export const DATA_DIR_NAME = '.dsh-ai-subscription'
+// 旧包名的数据目录：改名后仍能发现旧 profile/读到既有偏好与缓存。
+const LEGACY_PACKAGE_NAMES = ['dsh-pi-ai-connector']
+const LEGACY_DATA_DIR_NAMES = ['.dsh-pi-ai-connector']
 
 export function resolveDshHome() {
   const override = process.env.DSH_HOME
@@ -14,8 +17,9 @@ export function resolveDshHome() {
 function profileDeclaresPlugin(profileDir) {
   try {
     const manifest = JSON.parse(fs.readFileSync(path.join(profileDir, 'package.json'), 'utf8'))
+    const names = [PACKAGE_NAME, ...LEGACY_PACKAGE_NAMES]
     return ['dependencies', 'devDependencies', 'optionalDependencies'].some(section =>
-      manifest?.[section] && typeof manifest[section][PACKAGE_NAME] === 'string')
+      names.some(name => manifest?.[section] && typeof manifest[section][name] === 'string'))
   } catch {
     return false
   }
@@ -51,6 +55,15 @@ export function resolveDataDir() {
   const override = process.env.DSH_PI_AI_CONNECTOR_DATA_DIR
   if (typeof override === 'string' && override.trim() !== '') return override.trim()
   const profileDir = discoverProfileDir()
-  if (profileDir) return path.join(profileDir, DATA_DIR_NAME)
-  return path.join(resolveDshHome(), DATA_DIR_NAME)
+  const roots = [profileDir, resolveDshHome()].filter(Boolean)
+  for (const root of roots) {
+    const dataDir = path.join(root, DATA_DIR_NAME)
+    if (fs.existsSync(dataDir)) return dataDir
+    for (const legacy of LEGACY_DATA_DIR_NAMES) {
+      const fallback = path.join(root, legacy)
+      if (fs.existsSync(fallback)) return fallback
+    }
+  }
+  // 尚无数据目录：用新名建立，后续读写会创建它。
+  return path.join(roots[0], DATA_DIR_NAME)
 }

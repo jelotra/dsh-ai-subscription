@@ -6,6 +6,9 @@ import {
   saveProviderPreferences,
   selectEnabledModelIds,
 } from './prefs.js'
+import { normalizeEffortList, pickSupportedEffort, reasoningEffortsFromFact } from './reasoning.js'
+import { createInstalledCatalogFetcher, resolveCatalogByStrategy } from './catalog.js'
+import { createDiagnostics } from './diagnostics.js'
 import { persistAllCache, sanitizeAccount, sanitizeAccountView } from './cache.js'
 import {
   accessRemainingMs,
@@ -41,6 +44,27 @@ function emitModelsUpdated(ctx, providerId) {
 export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
   const providerId = adapter.id
   const vault = createProviderVault(providerId, adapter.slug ?? providerId)
+  const diagnostics = createDiagnostics({ dataDir, logger: ctx.logger })
+  diagnostics.info(providerId, 'runtime 已创建', { dataDir: Boolean(dataDir) })
+  diagnostics.persist()
+  const fetchInstalledCatalog = createInstalledCatalogFetcher(ctx, diagnostics)
+
+  /**
+   * Resolve an adapter catalog into the final catalog used by the runtime.
+   * The strategy belongs to the adapter (`catalogSource`), not to this runtime:
+   * Copilot is `remote`, Codex is `account`, and the default is `runtime` union.
+   * A new provider cannot change how an existing one resolves its catalog.
+   */
+  const resolveCatalog = async (baseCatalog, signal) => {
+    if (!baseCatalog) return baseCatalog
+    const installed = await fetchInstalledCatalog(providerId, signal)
+    const { catalog, outcome } = resolveCatalogByStrategy(adapter.catalogSource, baseCatalog, installed)
+    if (outcome) {
+      diagnostics?.[outcome.level]?.(providerId, outcome.message, outcome.detail)
+      diagnostics?.persist?.()
+    }
+    return catalog
+  }
 
   let routeRegistration = null
   let registeredReasoning = null
@@ -77,9 +101,41 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
   const effectiveReasoningEffort = () =>
     normalizeReasoningEffort(getPrefs().defaultReasoningEffort) ?? DEFAULT_REASONING_EFFORT
 
+  /**
+   * Converge a preferred effort onto what a model actually supports.
+   *
+   * DSH's llm service exposes the exact model's reasoning metadata through
+   * `resolveModelInfo`; that is authoritative (it reflects pi-ai's installed
+   * catalog plus the profile this connector registered). When it is absent or
+   * unavailable, fall back to the connector's own catalog facts.
+   */
+  const resolveCapableEffort = async (modelId, desired) => {
+    if (!desired) return desired
+    let supported = []
+    let defaultEffort = null
+    const llm = typeof ctx.get === 'function' ? ctx.get('llm') : null
+    if (llm && typeof llm.resolveModelInfo === 'function' && modelId) {
+      try {
+        const info = await llm.resolveModelInfo(providerId, modelId)
+        if (Array.isArray(info?.reasoning?.efforts)) {
+          supported = info.reasoning.efforts
+            .map(effort => effort?.id)
+            .filter(id => typeof id === 'string')
+        }
+        if (typeof info?.reasoning?.defaultEffort === 'string') defaultEffort = info.reasoning.defaultEffort
+      } catch {
+        // Capability lookup is advisory; a failure must not break route registration.
+      }
+    }
+    if (supported.length === 0) {
+      supported = normalizeEffortList(cachedModelFacts?.[modelId]?.reasoningEfforts)
+    }
+    return pickSupportedEffort(desired, supported, defaultEffort) ?? desired
+  }
+
   const refreshRecord = async () => {
     state.record = await vault.readActiveRecord(ctx).catch(error => {
-      ctx.logger?.warn?.(`dsh-pi-ai-connector[${providerId}]: 读取凭据失败`, sanitizeMessage(error))
+      ctx.logger?.warn?.(`dsh-ai-subscription[${providerId}]: 读取凭据失败`, sanitizeMessage(error))
       return state.record
     })
     return state.record
@@ -92,11 +148,11 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
       const current = typeof adm.currentSelection === 'function' ? adm.currentSelection() : null
       const nextModel = modelId ?? (current?.provider === providerId ? current.model : null)
       if (!nextModel) return
-      const nextEffort = reasoningEffort ?? effectiveReasoningEffort()
+      const nextEffort = await resolveCapableEffort(nextModel, reasoningEffort ?? effectiveReasoningEffort())
       if (current?.provider === providerId && current.model === nextModel && current.reasoningEffort === nextEffort) return
       await adm.saveSelection({ provider: providerId, model: nextModel, reasoningEffort: nextEffort })
     } catch (error) {
-      ctx.logger?.warn?.(`dsh-pi-ai-connector[${providerId}]: 同步默认模型失败`, sanitizeMessage(error))
+      ctx.logger?.warn?.(`dsh-ai-subscription[${providerId}]: 同步默认模型失败`, sanitizeMessage(error))
     }
   }
 
@@ -113,9 +169,16 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
     const grantIds = Array.isArray(state.record?.payload?.availableModelIds)
       ? state.record.payload.availableModelIds.filter(id => typeof id === 'string' && id.length > 0)
       : []
-    const baseIds = grantIds.length > 0
-      ? grantIds
-      : (Array.isArray(cachedModels?.ids) ? cachedModels.ids.filter(id => typeof id === 'string' && id.length > 0) : [])
+    const catalogIds = Array.isArray(cachedModels?.ids)
+      ? cachedModels.ids.filter(id => typeof id === 'string' && id.length > 0)
+      : []
+    // Runtime-following providers are fully dynamic: the catalog is the only
+    // source of models, and disabledModels is the only exclusion. A stale grant
+    // can never resurrect a model pi-ai no longer ships. Remote providers keep
+    // their account-scoped grant as the authority.
+    const baseIds = adapter.catalogSource === 'remote'
+      ? (grantIds.length > 0 ? grantIds : catalogIds)
+      : catalogIds
     return baseIds.length > 0 ? selectEnabledModelIds(baseIds, getPrefs().disabledModels) : []
   }
 
@@ -131,10 +194,31 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
     return enabled[0]
   }
 
+  /** Signature of the profile inputs, so a late catalog refresh re-registers. */
+  const buildProfileKey = candidateIds => candidateIds.map(id => {
+    const fact = cachedModelFacts?.[id]
+    return [
+      id,
+      fact?.name ?? '',
+      fact?.contextWindow ?? '',
+      fact?.maxOutputTokens ?? '',
+      Array.isArray(fact?.reasoningEfforts) ? fact.reasoningEfforts.join(',') : '',
+      Array.isArray(fact?.inputModalities) ? fact.inputModalities.join(',') : '',
+    ].join('\u0001')
+  }).join('\n')
+
   const ensureRouteRegistration = () => {
     if (disposed) return
     const registry = ctx.piAiProviders
     if (!registry || typeof registry.register !== 'function') return
+    if (getPrefs().disabled === true) {
+      if (routeRegistration !== null) {
+        withdrawRoute()
+        emitModelsUpdated(ctx, providerId)
+        ctx.logger?.info?.(`dsh-ai-subscription[${providerId}]: provider 已停用，已撤回模型路由`)
+      }
+      return
+    }
     if (isUsableOAuthGrant(state.record)) {
       const reasoning = effectiveReasoningEffort()
       const targetIds = enabledRouteModelIds()
@@ -142,24 +226,22 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
         if (routeRegistration !== null) {
           withdrawRoute()
           emitModelsUpdated(ctx, providerId)
-          ctx.logger?.info?.(`dsh-pi-ai-connector[${providerId}]: 当前账号无可用模型，已撤回路由`)
+          ctx.logger?.info?.(`dsh-ai-subscription[${providerId}]: 当前账号无可用模型，已撤回路由`)
         }
         return
       }
-      const targetKey = targetIds.join('\n')
+      const targetKey = buildProfileKey(targetIds)
       if (routeRegistration !== null && registeredReasoning === reasoning && registeredModelKey === targetKey) return
       if (routeRegistration !== null) withdrawRoute()
       let candidateIds = [...targetIds]
       while (true) {
-        const profile = candidateIds.length > 0
-          ? { displayName: adapter.displayName, reasoning, models: candidateIds.map(id => ({ id })) }
-          : { displayName: adapter.displayName, reasoning }
         try {
-          routeRegistration = registry.register(providerId, profile)
+          routeRegistration = registry.register(providerId, buildRouteProfile(reasoning, candidateIds))
           registeredReasoning = reasoning
           registeredModelKey = targetKey
           emitModelsUpdated(ctx, providerId)
           void syncAgentDefaultModel({ reasoningEffort: reasoning })
+          void reconcileRouteReasoning(registry, reasoning, targetKey)
           return
         } catch (error) {
           const msg = String(error?.message ?? error ?? '')
@@ -172,7 +254,9 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
           routeRegistration = null
           registeredReasoning = null
           registeredModelKey = null
-          ctx.logger?.warn?.(`dsh-pi-ai-connector[${providerId}]: 注册路由失败`, sanitizeMessage(error))
+          ctx.logger?.warn?.(`dsh-ai-subscription[${providerId}]: 注册路由失败`, sanitizeMessage(error))
+          diagnostics?.warn?.(providerId, '注册路由失败', { reason: sanitizeMessage(error) })
+          diagnostics?.persist?.()
           return
         }
       }
@@ -180,6 +264,63 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
       withdrawRoute()
       emitModelsUpdated(ctx, providerId)
     }
+  }
+
+  /** Describe each model honestly so pi-ai does not materialize it as non-reasoning. */
+  const buildRouteProfile = (reasoning, candidateIds) => {
+    if (candidateIds.length === 0) return { displayName: adapter.displayName, reasoning }
+    const models = candidateIds.map(id => {
+      const fact = cachedModelFacts?.[id]
+      const entry = { id }
+      // DSH's model picker reads the materialized model name from the profile.
+      // Without an explicit name, a model absent from pi-ai's catalog falls
+      // back to its raw id, while the plugin page still shows modelFacts.name.
+      if (typeof fact?.name === 'string' && fact.name) entry.name = fact.name
+      if (Array.isArray(fact?.inputModalities) && fact.inputModalities.length > 0) {
+        entry.input = fact.inputModalities.filter(modality => modality === 'text' || modality === 'image')
+      }
+      const efforts = reasoningEffortsFromFact(fact)
+      if (efforts) entry.reasoningEfforts = efforts
+      if (Number.isInteger(fact?.contextWindow) && fact.contextWindow > 0) entry.contextWindow = fact.contextWindow
+      if (Number.isInteger(fact?.maxOutputTokens) && fact.maxOutputTokens > 0) entry.maxTokens = fact.maxOutputTokens
+      return entry
+    })
+    return { displayName: adapter.displayName, reasoning, models }
+  }
+
+  /**
+   * After registration, converge the route-level effort onto what the exact
+   * model supports. DSH validates `options.reasoningEffort ?? profile.reasoning`
+   * at request time, so a stale global default would still fail for requests
+   * that do not carry an explicit effort (subagents, title generation, ...).
+   */
+  const reconcileRouteReasoning = (registry, reasoning, profileKey) => {
+    void (async () => {
+      const modelId = pickPreferredRouteModelId() ?? enabledRouteModelIds()[0]
+      if (!modelId) return
+      const safe = await resolveCapableEffort(modelId, reasoning)
+      if (!safe || safe === reasoning) return
+      if (routeRegistration === null || registeredReasoning !== reasoning || registeredModelKey !== profileKey) return
+      const profile = buildRouteProfile(safe, enabledRouteModelIds())
+      try {
+        if (typeof routeRegistration.replace === 'function') {
+          routeRegistration.replace(profile)
+          registeredReasoning = safe
+        } else {
+          const dispose = routeRegistration
+          routeRegistration = null
+          try { dispose() } catch {}
+          routeRegistration = registry.register(providerId, profile)
+          registeredReasoning = safe
+          emitModelsUpdated(ctx, providerId)
+        }
+        void syncAgentDefaultModel({ reasoningEffort: safe })
+      } catch (error) {
+        ctx.logger?.warn?.(`dsh-ai-subscription[${providerId}]: 推理档位自适应校正失败`, sanitizeMessage(error))
+        diagnostics?.warn?.(providerId, '推理档位自适应校正失败', { reason: sanitizeMessage(error) })
+        diagnostics?.persist?.()
+      }
+    })()
   }
 
   const cacheAccountFromMeta = meta => {
@@ -258,9 +399,36 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
         lastUsedAt: touch ? Date.now() : (Number.isFinite(prevMeta.lastUsedAt) ? prevMeta.lastUsedAt : undefined),
       })
     } catch (error) {
-      ctx.logger?.warn?.(`dsh-pi-ai-connector[${providerId}]: 归档同步失败`, sanitizeMessage(error))
+      ctx.logger?.warn?.(`dsh-ai-subscription[${providerId}]: 归档同步失败`, sanitizeMessage(error))
       return null
     }
+  }
+
+  /**
+   * Keep the account's enabled-model list in step with a runtime-following
+   * catalog. New models become enabled by default; an explicit user disable
+   * (disabledModels) still wins. Remote providers keep their account-scoped list.
+   */
+  const syncAvailableModelIds = async (catalogIds, stillActive) => {
+    if (adapter.catalogSource === 'remote' || !Array.isArray(catalogIds) || catalogIds.length === 0) return false
+    const record = await refreshRecord()
+    if (!stillActive() || !isUsableOAuthGrant(record)) return false
+    const enabled = selectEnabledModelIds(catalogIds, getPrefs().disabledModels)
+    const previous = Array.isArray(record.payload.availableModelIds) ? record.payload.availableModelIds : []
+    const same = previous.length === enabled.length && previous.every((id, index) => id === enabled[index])
+    if (same) return false
+    await vault.commitActiveGrant(ctx, { ...record.payload, availableModelIds: enabled })
+    await vault.syncActiveMirror(ctx)
+    await refreshRecord()
+    if (!stillActive()) return false
+    ensureRouteRegistration()
+    emitModelsUpdated(ctx, providerId)
+    diagnostics?.info?.(providerId, '可用模型列表已更新', {
+      added: enabled.filter(id => !previous.includes(id)),
+      removed: previous.filter(id => !enabled.includes(id)),
+    })
+    diagnostics?.persist?.()
+    return true
   }
 
   const backgroundRefreshActive = ({ forceCatalog = false, touch = false } = {}) => {
@@ -283,7 +451,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
             if (!stillActive()) return
             if (quota?.login) cachedAccount = sanitizeAccount(quota)
           } catch (error) {
-            ctx.logger?.warn?.(`dsh-pi-ai-connector[${providerId}]: 背景订阅查询失败`, sanitizeMessage(error))
+            ctx.logger?.warn?.(`dsh-ai-subscription[${providerId}]: 背景订阅查询失败`, sanitizeMessage(error))
           }
         }
         let loginName = cachedAccount?.login ?? null
@@ -297,15 +465,23 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
         }
         if (!stillActive()) return
 
-        if (forceCatalog || !cachedModels || !Array.isArray(cachedModels.ids) || !cachedModelFacts) {
+        // A runtime-following catalog can change between DSH restarts even when
+        // a cached view exists, so it must be re-resolved on every background pass.
+        const followsRuntimeCatalog = adapter.catalogSource !== 'remote'
+        if (forceCatalog || followsRuntimeCatalog || !cachedModels || !Array.isArray(cachedModels.ids) || !cachedModelFacts) {
           try {
-            const catalog = await adapter.fetchCatalog(payload)
+            const catalog = await resolveCatalog(await adapter.fetchCatalog(payload))
             if (!stillActive()) return
             cachedModels = { ids: catalog.ids, fetchedAt: Date.now(), error: null }
             cachedModelFacts = catalog.facts ?? {}
             ensureRouteRegistration()
+            try { await syncAvailableModelIds(cachedModels.ids, stillActive) } catch (error) {
+              ctx.logger?.warn?.(`dsh-ai-subscription[${providerId}]: 同步可用模型列表失败`, sanitizeMessage(error))
+              diagnostics?.warn?.(providerId, '同步可用模型列表失败', { reason: sanitizeMessage(error) })
+              diagnostics?.persist?.()
+            }
           } catch (error) {
-            ctx.logger?.warn?.(`dsh-pi-ai-connector[${providerId}]: 背景模型目录补抓失败`, sanitizeMessage(error))
+            ctx.logger?.warn?.(`dsh-ai-subscription[${providerId}]: 背景模型目录补抓失败`, sanitizeMessage(error))
           }
         }
         if (!stillActive()) return
@@ -362,12 +538,12 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
       let facts = {}
       let catalogError = null
       try {
-        const catalog = await adapter.fetchCatalog(rawGrant, controller.signal)
+        const catalog = await resolveCatalog(await adapter.fetchCatalog(rawGrant, controller.signal), controller.signal)
         modelIds = catalog.ids
         facts = catalog.facts ?? {}
       } catch (error) {
         catalogError = sanitizeMessage(error)
-        ctx.logger?.warn?.(`dsh-pi-ai-connector[${providerId}]: 登录后获取模型目录失败`, catalogError)
+        ctx.logger?.warn?.(`dsh-ai-subscription[${providerId}]: 登录后获取模型目录失败`, catalogError)
       }
 
       const enabledModelIds = selectEnabledModelIds(modelIds, getPrefs().disabledModels)
@@ -392,7 +568,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
       try {
         quotaAccount = await adapter.fetchAccount(grant, controller.signal)
       } catch (error) {
-        ctx.logger?.warn?.(`dsh-pi-ai-connector[${providerId}]: 登录后订阅信息查询失败`, sanitizeMessage(error))
+        ctx.logger?.warn?.(`dsh-ai-subscription[${providerId}]: 登录后订阅信息查询失败`, sanitizeMessage(error))
       }
 
       const fallbackLogin = rawGrant.loginHint ?? null
@@ -421,7 +597,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
       if (controller.signal.aborted || /cancelled/i.test(message)) {
         finishLogin('cancelled', null, null)
       } else {
-        ctx.logger?.warn?.(`dsh-pi-ai-connector[${providerId}]: 登录流程失败`, message)
+        ctx.logger?.warn?.(`dsh-ai-subscription[${providerId}]: 登录流程失败`, message)
         finishLogin('failed', null, message)
       }
     }
@@ -543,6 +719,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
     const loginName = typeof body?.login === 'string' ? body.login.trim() : ''
     if (!loginName || /[\s/]/.test(loginName)) throw new HttpError(400, '账号参数无效')
     if (loginIsBusy()) throw new HttpError(409, '登录流程进行中，请先取消再切换账号')
+    if (isAccountDisabled(loginName)) throw new HttpError(409, `@${loginName} 已停用，请先启用该账号再切换`)
     await activateArchivedAccount(loginName, { activateProvider: body?.activateProvider === true })
     return { switchedTo: loginName }
   }
@@ -596,14 +773,14 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
     let freshCatalogIds = null
     if (withModels) {
       try {
-        const catalog = await adapter.fetchCatalog(nextRawGrant, signal)
+        const catalog = await resolveCatalog(await adapter.fetchCatalog(nextRawGrant, signal), signal)
         if (Array.isArray(catalog.ids)) {
           freshCatalogIds = catalog.ids
           cachedModels = { ids: catalog.ids, fetchedAt: Date.now(), error: null }
           cachedModelFacts = catalog.facts ?? {}
         }
       } catch (error) {
-        ctx.logger?.warn?.(`dsh-pi-ai-connector[${providerId}]: 模型目录刷新失败`, sanitizeMessage(error))
+        ctx.logger?.warn?.(`dsh-ai-subscription[${providerId}]: 模型目录刷新失败`, sanitizeMessage(error))
       }
     }
     const enabled = freshCatalogIds !== null
@@ -648,7 +825,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
       if (!stillActive()) return { refreshed }
       if (quota?.login) cachedAccount = sanitizeAccount(quota)
     } catch (error) {
-      ctx.logger?.warn?.(`dsh-pi-ai-connector[${providerId}]: 订阅信息查询失败`, sanitizeMessage(error))
+      ctx.logger?.warn?.(`dsh-ai-subscription[${providerId}]: 订阅信息查询失败`, sanitizeMessage(error))
     }
     if (!stillActive()) return { refreshed }
     if (isUsableOAuthGrant(record) && cachedAccount?.login) {
@@ -667,12 +844,20 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
       lastVerify = { at: Date.now(), ok: false, stage: 'record', error: '尚未登录' }
       return lastVerify
     }
+    const refresh = record.payload.refresh
+    const stillActive = () => !disposed && state.record?.payload?.refresh === refresh
     try {
       const result = await adapter.verify(record.payload)
       if (result.catalog) {
-        cachedModels = { ids: result.catalog.ids, fetchedAt: Date.now(), error: null }
-        cachedModelFacts = result.catalog.facts ?? {}
+        const catalog = await resolveCatalog(result.catalog)
+        cachedModels = { ids: catalog.ids, fetchedAt: Date.now(), error: null }
+        cachedModelFacts = catalog.facts ?? {}
         ensureRouteRegistration()
+        try { await syncAvailableModelIds(cachedModels.ids, stillActive) } catch (error) {
+          ctx.logger?.warn?.(`dsh-ai-subscription[${providerId}]: 同步可用模型列表失败`, sanitizeMessage(error))
+          diagnostics?.warn?.(providerId, '同步可用模型列表失败', { reason: sanitizeMessage(error) })
+          diagnostics?.persist?.()
+        }
       }
       lastVerify = {
         at: Date.now(),
@@ -804,6 +989,50 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
     return { provider: providerId, model: preferredModel }
   }
 
+  /**
+   * Provider 级停用/启用。停用是纯路由层操作：凭据、账号归档、模型偏好全部
+   * 保留，只是撤回 pi-ai 路由（模型选择器分组、配额胶囊随之消失），恢复时
+   * 重新注册并触发一次后台刷新把目录带回最新。
+   */
+  const setProviderEnabled = async body => {
+    const enabled = body?.enabled === true
+    const prefs = getPrefs()
+    setPrefs({ ...prefs, disabled: !enabled || undefined })
+    ensureRouteRegistration()
+    emitModelsUpdated(ctx, providerId)
+    if (enabled && isUsableOAuthGrant(state.record)) {
+      void backgroundRefreshActive().catch(() => {})
+    }
+    return { enabled }
+  }
+
+  /** 账号级停用标记：停用中的账号不可被切换为活跃账号。 */
+  const isAccountDisabled = loginName => (getPrefs().disabledAccounts ?? []).includes(loginName)
+
+  /**
+   * 账号级停用/启用：只关停单个账号，不动 Provider。语义分层于 provider-toggle：
+   * - Provider 停用：所有账号停用，撤整个 pi-ai 路由（模型选择器/胶囊消失）；
+   * - 账号停用：仅关停该账号——若它是当前活跃账号，撤下其活跃凭据与路由
+   *   （归档与凭据保留），重新启用后可一键切回。
+   */
+  const doAccountToggle = async body => {
+    const loginName = typeof body?.login === 'string' ? body.login.trim() : ''
+    if (!loginName || /[\s/]/.test(loginName)) throw new HttpError(400, '账号参数无效')
+    const current = await refreshRecord()
+    const activeRefresh = isUsableOAuthGrant(current) ? current.payload.refresh : null
+    const accounts = await vault.listAccounts(ctx, { activeRefresh })
+    const target = accounts.find(a => a.login === loginName)
+    if (!target) throw new HttpError(404, '账号库中没有该账号的存档')
+    const enabled = body?.enabled !== false
+    if (!enabled && target.active) await doLogout()
+    const prefs = getPrefs()
+    const next = new Set(prefs.disabledAccounts ?? [])
+    if (enabled) next.delete(loginName)
+    else next.add(loginName)
+    setPrefs({ ...prefs, disabledAccounts: [...next] })
+    return { login: loginName, enabled }
+  }
+
   const buildSnapshot = async () => {
     await mutationChain.catch(() => {})
     const startEpoch = switchEpoch
@@ -817,6 +1046,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
     let accountsError = null
     try {
       accounts = await vault.listAccounts(ctx, { activeRefresh })
+      accounts = accounts.map(a => ({ ...a, disabled: isAccountDisabled(a.login) || undefined }))
       activeLogin = accounts.find(a => a.active)?.login ?? null
       const activeAccount = accounts.find(a => a.active)
       if (activeAccount) {
@@ -846,6 +1076,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
       id: providerId,
       displayName: adapter.displayName,
       shortName: adapter.shortName ?? adapter.displayName,
+      enabled: getPrefs().disabled !== true,
       authMethods: adapter.authMethods ?? ['device-code'],
       record: {
         key: vault.recordKey,
@@ -890,8 +1121,10 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
       if (action === 'login-cancel') return cancelLogin()
       if (action === 'logout') return doLogout()
       if (action === 'account-switch') return doAccountSwitch(body)
+      if (action === 'account-toggle') return doAccountToggle(body)
       if (action === 'account-remove') return doAccountRemove(body)
       if (action === 'activate-provider') return activateProvider()
+      if (action === 'provider-toggle') return setProviderEnabled(body)
       if (action === 'model-toggle') return setModelEnabled(body)
       if (action === 'model-batch') return batchToggleModels(body)
       if (action === 'model-set-default') return setDefaultModel(body)
@@ -907,6 +1140,7 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
 
   const bootstrap = async () => {
     await refreshRecord()
+    if (getPrefs().disabled === true) return
     if (isUsableOAuthGrant(state.record)) {
       const activeLogin = await vault.findAccountLoginByRefresh(ctx, state.record.payload.refresh).catch(() => null)
       if (activeLogin) {
@@ -937,5 +1171,6 @@ export function createProviderRuntime({ ctx, adapter, dataDir, sharedState }) {
     dispose,
     buildSnapshot,
     dispatchAction,
+    diagnosticsSnapshot: () => diagnostics.snapshot(),
   }
 }

@@ -1,0 +1,28 @@
+# 默认忽略根目录的一切，只白名单保留插件交付所需的文件/目录。
+# 临时靶场（.tmp/）、ACL 恢复记录、node_modules 等一律不进版本库。
+/*
+
+!/.gitignore
+!/README.md
+!/index.js
+!/client.js
+!/package.json
+!/cordis.patch.yml
+!/icon.svg
+
+!/core/
+!/providers/
+!/scripts/
+!/locale/
+
+/core/*
+!/core/*.js
+
+/providers/*
+!/providers/*.js
+
+/scripts/*
+!/scripts/*.mjs
+
+/locale/*
+!/locale/*.json

@@ -6,6 +6,9 @@
  *   - Active route record (read by pi-ai): `llm-pi-ai/<providerId>`
  *   - Active mirror: `dsh-pi-ai-connector/active-<providerSlug>`
  *   - Account archive: `dsh-pi-ai-connector/acct-<providerSlug>-<loginSlug>`
+ *
+ * VAULT_OWNER 保留旧包名：这是已存账号的凭据 key 命名空间，改名会导致
+ * 既有归档全部读不到。它只是内部 key 前缀，不对外显示。
  */
 
 export const VAULT_OWNER = 'dsh-pi-ai-connector'

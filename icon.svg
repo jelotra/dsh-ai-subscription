@@ -1,4 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-  <circle cx="12" cy="12" r="9"/>
-  <path d="M8 12h8M12 8v8"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+  <!-- 三个订阅节点汇入中心枢纽：上方一个、下方两个，形成稳定的三角构图 -->
+  <path d="M18 12.4V9.2M13.5 20.6L10.3 23M22.5 20.6L25.7 23" stroke="#6b7c93" stroke-width="1.7" stroke-linecap="round"/>
+  <circle cx="18" cy="18" r="5.3" stroke="#4c9aff" stroke-width="2.8"/>
+  <circle cx="18" cy="18" r="1.9" fill="#4c9aff"/>
+  <circle cx="18" cy="6.2" r="2.9" fill="#2ea043"/>
+  <circle cx="8.2" cy="25" r="2.9" fill="#2ea043"/>
+  <circle cx="27.8" cy="25" r="2.9" fill="#2ea043"/>
 </svg>

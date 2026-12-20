@@ -1,5 +1,5 @@
 /**
- * GitHub Copilot OAuth provider adapter for dsh-pi-ai-connector.
+ * GitHub Copilot OAuth provider adapter for dsh-ai-subscription.
  */
 
 import { requestText } from '../core/http.js'
@@ -245,6 +245,9 @@ export const githubCopilotAdapter = {
   displayName: 'GitHub Copilot',
   shortName: 'Copilot',
   authMethods: ['device-code'],
+  // The account's /models endpoint is authoritative: pi-ai's generic catalog
+  // would list models this subscription cannot use. Keep the adapter catalog.
+  catalogSource: 'remote',
 
   async startAuth(body, signal) {
     const domainInput = typeof body?.enterpriseUrl === 'string' ? body.enterpriseUrl : ''
@@ -345,7 +348,7 @@ export const githubCopilotAdapter = {
       headers: {
         Authorization: `token ${grant.refresh}`,
         Accept: 'application/json',
-        'User-Agent': 'dsh-pi-ai-connector/1.0.0',
+        'User-Agent': 'dsh-ai-subscription/1.0.0',
       },
       signal: requestSignal(signal),
     })

@@ -1,5 +1,5 @@
 /**
- * dsh-pi-ai-connector — Unified OAuth subscription connector for DSH pi-ai.
+ * dsh-ai-subscription — Unified OAuth subscription connector for DSH pi-ai.
  *
  * Manages multiple OAuth subscription providers (GitHub Copilot, OpenAI Codex, ...)
  * through a single Cordis plugin with per-provider multi-account vaults,
@@ -12,16 +12,18 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { resolveDataDir } from './core/paths.js'
 import { loadAllPreferences } from './core/prefs.js'
 import { loadAllCache } from './core/cache.js'
+import { PI_BUILTIN_PROVIDERS } from './core/pi-providers.js'
 import { createProviderRuntime, HttpError, sanitizeMessage } from './core/provider-runtime.js'
 import { githubCopilotAdapter } from './providers/github-copilot.js'
 import { openaiCodexAdapter } from './providers/openai-codex.js'
 
-export const name = 'dsh-pi-ai-connector'
+export const name = 'dsh-ai-subscription'
 export const inject = ['credentials', 'piAiProviders']
 
-const ROUTE_BASE = '/plugins/dsh-pi-ai-connector'
+const ROUTE_BASE = '/plugins/dsh-ai-subscription'
 const STATUS_PATH = `${ROUTE_BASE}/status`
 const ACTION_PATH = `${ROUTE_BASE}/action`
+const DIAGNOSTICS_BASE = `${ROUTE_BASE}/diagnostics`
 const BODY_LIMIT = 16 * 1024
 
 const PLUGIN_VERSION = (() => {
@@ -102,6 +104,7 @@ export function apply(ctx, config = {}) {
       mutateKey,
       providerOrder: order,
       providers,
+      piProviders: PI_BUILTIN_PROVIDERS,
     }
   }
 
@@ -111,7 +114,7 @@ export function apply(ctx, config = {}) {
     void buildFullSnapshot().then(
       snapshot => sendJson(res, 200, snapshot),
       error => {
-        ctx.logger?.warn?.('dsh-pi-ai-connector: status route failed', sanitizeMessage(error))
+        ctx.logger?.warn?.('dsh-ai-subscription: status route failed', sanitizeMessage(error))
         sendJson(res, 500, { error: '读取状态失败' })
       },
     )
@@ -124,7 +127,7 @@ export function apply(ctx, config = {}) {
       const raw = await readBody(req)
       let body
       try { body = JSON.parse(raw || '{}') } catch { throw new HttpError(400, '请求 JSON 无效') }
-      if (!safeEqual(req.headers['x-dsh-pi-ai-connector-key'], mutateKey)) {
+      if (!safeEqual(req.headers['x-dsh-ai-subscription-key'], mutateKey)) {
         res.statusCode = 403
         res.end()
         return
@@ -140,15 +143,28 @@ export function apply(ctx, config = {}) {
     } catch (error) {
       const status = error instanceof HttpError ? error.status : 500
       if (!(error instanceof HttpError)) {
-        ctx.logger?.warn?.('dsh-pi-ai-connector: action failed', sanitizeMessage(error))
+        ctx.logger?.warn?.('dsh-ai-subscription: action failed', sanitizeMessage(error))
       }
       sendJson(res, status, { status: 'error', error: sanitizeMessage(error) })
     }
   }
 
+  /** 诊断事件环单独成路由：不进 /status 快照，避免后台事件常态触发前端全页重渲染。 */
+  const diagnosticsHandler = providerId => (req, res) => {
+    if (req.method !== 'GET') { res.statusCode = 405; res.end(); return }
+    if (!isLoopback(req)) { res.statusCode = 403; res.end(); return }
+    const runtime = runtimes.get(providerId)
+    sendJson(res, 200, {
+      status: 'ok',
+      version: PLUGIN_VERSION,
+      providerId,
+      events: runtime ? runtime.diagnosticsSnapshot() : [],
+    })
+  }
+
   for (const runtime of runtimes.values()) {
     void runtime.bootstrap().catch(error => {
-      ctx.logger?.warn?.(`dsh-pi-ai-connector[${runtime.providerId}]: bootstrap failed`, sanitizeMessage(error))
+      ctx.logger?.warn?.(`dsh-ai-subscription[${runtime.providerId}]: bootstrap failed`, sanitizeMessage(error))
     })
   }
 
@@ -157,11 +173,14 @@ export function apply(ctx, config = {}) {
     webCtx.effect(() => {
       const disposeStatus = webCtx.webServer.register({ kind: 'exact', path: STATUS_PATH, handler: statusHandler })
       const disposeAction = webCtx.webServer.register({ kind: 'exact', path: ACTION_PATH, handler: actionHandler })
+      const disposeDiag = [...runtimes.keys()].map(id =>
+        webCtx.webServer.register({ kind: 'exact', path: `${DIAGNOSTICS_BASE}/${id}`, handler: diagnosticsHandler(id) }))
       return () => {
         try { disposeStatus() } catch {}
         try { disposeAction() } catch {}
+        for (const dispose of disposeDiag) { try { dispose() } catch {} }
       }
-    }, 'dsh-pi-ai-connector: web routes')
+    }, 'dsh-ai-subscription: web routes')
   })
 
   ctx.effect(() => () => {
